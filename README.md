@@ -109,7 +109,7 @@ required for the default transport.
 
 | Mode | Flag | Data path | Notes |
 | --- | --- | --- | --- |
-| **SSH** (default) | — | system `ssh` / SFTP | Works with any SSH setup; one connection per data stream. |
+| **SSH** (default) | — | system `ssh` / SFTP | Works with any SSH setup; one connection per data stream, plus one shared connection for short remote commands (`--ssh-mux off` disables sharing). |
 | **Daemon TCP** | `--transport daemon` | pinned mTLS over TCP | One SSH bootstrap; the authenticated data channel can outlive it. |
 | **Daemon QUIC** | `--transport daemon --daemon-transport quic` | pinned QUIC TLS 1.3 | Experimental; one UDP connection, multiplexed streams, no 0-RTT. |
 | **Daemon SSH-forward** | `--transport daemon --daemon-bootstrap ssh-forward` | mTLS inside an SSH tunnel | The tunnel is required for the whole transfer. |

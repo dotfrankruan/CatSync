@@ -26,6 +26,7 @@ one-shot `catsyncd` and pinned mutual TLS.
 | `internal/executor` | Runs stages, tracks progress, resume, and verification. |
 | `internal/state` | Atomic run/task persistence and advisory destination locks. |
 | `internal/daemon` | Optional bootstrap, pinned TLS/QUIC data plane, RPC/SFTP/EXEC. |
+| `internal/sshmux` | Per-run private OpenSSH multiplexing master for short ssh commands (Unix). |
 
 ## Planning and ownership
 
@@ -289,6 +290,36 @@ mechanism.
 
 See [ssh-handoff.svg](assets/ssh-handoff.svg).
 
+## SSH connections
+
+With the SSH transport, CatSync starts two kinds of `ssh` process:
+
+| Kind | Examples | Multiplexing (`--ssh-mux auto`, Unix) |
+| --- | --- | --- |
+| Data streams | `ssh -s sftp` sessions, rsync `-e ssh` | Always opt out: `-o ControlMaster=no -o ControlPath=none` |
+| Short commands | manifest, `mkdir -p`, root check, `touch`, `test -ef`, identity, SHA-256 | Through the run's master: `-o ControlMaster=no -o ControlPath=<private socket>` |
+
+The executor starts the master (`ControlMaster=yes`, `-N -f`, `ControlPersist=600`,
+`ServerAlive*`) in `ensureRemote` before planning, so authentication happens
+once and before progress output. `closeRemote`, which every entry point defers,
+sends `ssh -O exit` and removes the 0700 control directory under `/tmp`. That
+covers success, failure, and cancellation by SIGINT or SIGTERM. The master is
+started with `os/exec`, not `process.Run`: `ssh -f` leaves the process group
+after authenticating, and the group cleanup in `process.Run` would race that
+step and could kill a ProxyCommand helper the master still needs.
+
+Data streams opt out because multiplexed channels share one TCP congestion
+window and per-connection SSH windows. The `-o` opt-out also overrides a
+`ControlMaster` the user set in `ssh_config`; `--ssh-mux off` removes every
+CatSync multiplexing option. A short command whose master is gone falls back
+to a direct connection, because `ControlMaster=no` never creates a socket. The
+master's `ServerAlive` settings make a master with a dead TCP connection exit
+within about 45 seconds, so short commands do not stall on it. `plan` starts no
+master, because it runs a single command. The daemon transport also starts
+none: its short operations are RPCs, and its bootstrap `ssh` is unchanged so
+the detached handoff and `ssh-forward` tunnel behave as before. The setting is
+per invocation and is not part of run state.
+
 ## Progress and verification
 
 Progress aggregates successful write-byte deltas from all active backends.
@@ -313,7 +344,10 @@ records; CatSync never downloads files just to hash them.
 
 - `CATSYNC_SSH` and `CATSYNC_RSYNC` replace programs for diagnostics/tests.
   `CATSYNC_SSH` must be a single whitespace-free token.
-- An explicit `--port` is recorded and applied to every SSH/SFTP/rsync path.
+- An explicit `--port` is recorded and applied to every SSH/SFTP/rsync path,
+  including the multiplexing master and `ssh -O exit`.
+- SSH connection sharing is Unix-only; Windows builds never add
+  `ControlMaster`/`ControlPath` options.
 - The source is not a snapshot. A file changed between checks fails its task.
 - `copy` does not transfer symlinks/special files; `sync` may delegate them to
   the final rsync pass.
