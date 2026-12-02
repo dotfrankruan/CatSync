@@ -830,32 +830,38 @@ func Plan(ctx context.Context, cfg Config) (*PlanOutcome, error) {
 }
 
 // warnConnectionPeak reports, without failing, when the planned parallel work
-// can hold more concurrent SSH connections than the guidance value. The check
+// asks for more concurrent SSH connections than the guidance value. The check
 // is advisory: --jobs and --streams are the operator's choice, so a wide plan
 // proceeds, but a typo that would open hundreds of connections is visible.
+// The native-large stage shares one session pool capped at
+// multistream.MaxSFTPStreams, so the warning also says how many sessions the
+// run will really hold.
 func (e *Executor) warnConnectionPeak(large, small, conservative int) {
-	peak := connectionPeak(large, small, conservative, e.cfg.Jobs, e.cfg.Streams)
-	if peak <= MaxSSHConnections {
-		return
-	}
 	jobs := max(e.cfg.Jobs, 1)
-	largeAtOnce := large
-	if largeAtOnce > jobs {
-		largeAtOnce = jobs
+	streams := max(e.cfg.Streams, 1)
+	largeAtOnce := min(large, jobs)
+	requested := largeAtOnce * streams
+	peak := connectionPeak(large, small, conservative, e.cfg.Jobs, e.cfg.Streams)
+	switch {
+	case requested > nativePoolSessions(large, jobs, streams):
+		e.warnf("plan asks for %d concurrent SSH connections (%d large file(s) × %d stream(s) per job); the native stage shares at most %d SFTP sessions across those files, so the run holds up to %d; continuing as requested",
+			requested, largeAtOnce, streams, nativePoolSessions(large, jobs, streams), peak)
+	case peak > MaxSSHConnections:
+		e.warnf("plan can hold up to %d concurrent SSH connections (%d large file(s) × %d stream(s) per job); continuing as requested",
+			peak, largeAtOnce, streams)
 	}
-	e.warnf("plan can hold up to %d concurrent SSH connections (%d large file(s) × %d stream(s) per job); continuing as requested",
-		peak, largeAtOnce, max(e.cfg.Streams, 1))
 }
 
 // connectionPeak computes the worst-case concurrent SSH connections of one
 // run from its parallel work. The stages run sequentially, so the peak is the
-// largest of the native stage (concurrent large files × streams per file),
-// the small-file stage (one ssh per concurrent rsync batch), and the
-// conservative rsync stage.
+// largest of the native stage (its shared session pool, nativePoolSessions:
+// concurrent large files × streams per file, capped at
+// multistream.MaxSFTPStreams), the small-file stage (one ssh per concurrent
+// rsync batch), and the conservative rsync stage.
 func connectionPeak(large, small, conservative, jobs, streams int) int {
 	jobs = max(jobs, 1)
 	streams = max(streams, 1)
-	peak := min(large, jobs) * streams
+	peak := nativePoolSessions(large, jobs, streams)
 	if p := min(small, jobs); p > peak {
 		peak = p
 	}

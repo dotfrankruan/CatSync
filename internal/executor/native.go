@@ -49,6 +49,12 @@ func legacyCheckpointName(ckptDir, rel string) string {
 // native system-SSH/SFTP multistream backend, one transfer per file,
 // bounded by the jobs semaphore. The persisted backend value stays "mscp" for
 // compatibility with existing runs.
+//
+// All files of the stage share one SFTP session pool (nativePoolSessions):
+// sessions are dialed once per stage, sequentially, and ramp up while the
+// first files already copy; each file leases up to --streams of them and
+// opens its own handles. The hardlink probe and the temp cleanup use pool
+// sessions instead of dialing extra ones.
 func (e *Executor) nativeLargeStage(ctx context.Context) error {
 	if e.run.Config.Direction.Effective() == state.DirectionRemoteToLocal {
 		return e.nativeLargeDownloadStage(ctx)
@@ -91,16 +97,26 @@ func (e *Executor) nativeLargeStage(ctx context.Context) error {
 		}
 	}
 
-	e.logf("stage native-large: %d large file(s), up to %d job(s) × %d SFTP session(s)",
-		len(idxs), e.run.Config.Jobs, e.run.Config.Streams)
+	sessions := nativePoolSessions(len(idxs), e.run.Config.Jobs, e.run.Config.Streams)
+	e.logf("stage native-large: %d large file(s), up to %d job(s) × %d SFTP session(s), sharing %d SFTP session(s)",
+		len(idxs), e.run.Config.Jobs, e.run.Config.Streams, sessions)
 
 	ckptDir, err := e.checkpointDir()
 	if err != nil {
 		return err
 	}
 
+	sp, err := e.newStagePool(ctx, "native-large", len(idxs), e.run.Config.Streams)
+	if err != nil {
+		if ferr := e.failBatch(e.tasksAt(idxs), fmt.Sprintf("native multistream: %v", err)); ferr != nil {
+			return ferr
+		}
+		return err
+	}
+	defer sp.close(e)
+
 	// Probe the hardlink capability once, before any temp write.
-	hardlinkOK, probeErr := e.probeHardlink(ctx)
+	hardlinkOK, probeErr := e.probeHardlinkWith(ctx, sp)
 	if probeErr != nil {
 		if ctx.Err() != nil {
 			// Cancelled during the probe: never rewrite task ownership
@@ -130,7 +146,7 @@ func (e *Executor) nativeLargeStage(ctx context.Context) error {
 		go func(t *state.Task) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if err := e.nativeLargeTask(ctx, t, ckptDir); err != nil && ctx.Err() == nil {
+			if err := e.nativeLargeTask(ctx, t, ckptDir, sp); err != nil && ctx.Err() == nil {
 				errsMu.Lock()
 				errs = append(errs, err.Error())
 				errsMu.Unlock()
@@ -148,7 +164,8 @@ func (e *Executor) nativeLargeStage(ctx context.Context) error {
 }
 
 // nativeLargeDownloadStage downloads confirmed-new large files through
-// independent system-SSH SFTP sessions. Publication is a same-directory
+// one shared SFTP session pool (see nativeLargeStage); each file opens its
+// own read handles. Publication is a same-directory
 // local hardlink, so no remote hardlink extension or remote mkdir is
 // involved.
 func (e *Executor) nativeLargeDownloadStage(ctx context.Context) error {
@@ -176,10 +193,22 @@ func (e *Executor) nativeLargeDownloadStage(ctx context.Context) error {
 		}
 		return err
 	}
-	e.logf("stage native-large download: %d large file(s), up to %d job(s) × %d SFTP session(s)",
-		len(active), e.run.Config.Jobs, e.run.Config.Streams)
+	sessions := nativePoolSessions(len(active), e.run.Config.Jobs, e.run.Config.Streams)
+	e.logf("stage native-large download: %d large file(s), up to %d job(s) × %d SFTP session(s), sharing %d SFTP session(s)",
+		len(active), e.run.Config.Jobs, e.run.Config.Streams, sessions)
 	ckptDir, err := e.checkpointDir()
 	if err != nil {
+		return err
+	}
+	sp, err := e.newStagePool(ctx, "native-large", len(active), e.run.Config.Streams)
+	if err != nil {
+		if ferr := e.failBatch(active, fmt.Sprintf("native large download: %v", err)); ferr != nil {
+			return ferr
+		}
+		return err
+	}
+	defer sp.close(e)
+	if err := e.warmStagePool(ctx, sp, active); err != nil {
 		return err
 	}
 	sem := make(chan struct{}, e.run.Config.Jobs)
@@ -197,7 +226,7 @@ func (e *Executor) nativeLargeDownloadStage(ctx context.Context) error {
 		go func(t *state.Task) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if err := e.nativeLargeDownloadTask(ctx, t, ckptDir); err != nil && ctx.Err() == nil {
+			if err := e.nativeLargeDownloadTask(ctx, t, ckptDir, sp); err != nil && ctx.Err() == nil {
 				errsMu.Lock()
 				errs = append(errs, err.Error())
 				errsMu.Unlock()
@@ -214,7 +243,7 @@ func (e *Executor) nativeLargeDownloadStage(ctx context.Context) error {
 	return nil
 }
 
-func (e *Executor) nativeLargeDownloadTask(ctx context.Context, t *state.Task, ckptDir string) error {
+func (e *Executor) nativeLargeDownloadTask(ctx context.Context, t *state.Task, ckptDir string, sp *stagePool) error {
 	if strings.HasSuffix(t.Checkpoint, ".mscpckpt") || fileExists(legacyCheckpointName(ckptDir, t.Path)) {
 		return e.failTask(t, legacyMSCPMessage)
 	}
@@ -234,7 +263,8 @@ func (e *Executor) nativeLargeDownloadTask(ctx context.Context, t *state.Task, c
 	completed := 0
 	defer func() { e.progressFileDone(label, completed) }()
 	opts := multistream.TransferOptions{
-		SFTP:           e.remote.SFTPConfig(),
+		SFTP:           sp.cfg,
+		Pool:           sp.pool,
 		Streams:        e.run.Config.Streams,
 		Workers:        e.run.Config.Streams,
 		ChunkSize:      nativeChunkSize,
@@ -279,22 +309,6 @@ func (e *Executor) nativeLargeDownloadTask(ctx context.Context, t *state.Task, c
 		e.removeLocalTemp(result.TempPath)
 	}
 	return nil
-}
-
-// probeHardlink checks, via one short SFTP session, whether the server
-// supports the hardlink@openssh.com extension required for no-clobber
-// publish.
-func (e *Executor) probeHardlink(ctx context.Context) (bool, error) {
-	cfg := e.remote.SFTPConfig()
-	ok := false
-	err := cfg.WithClient(ctx, func(c *sftp.Client) error {
-		_, ok = c.HasExtension("hardlink@openssh.com")
-		return nil
-	})
-	if err != nil {
-		return false, err
-	}
-	return ok, nil
 }
 
 // nativeStartState classifies whether a task may still be treated as never
@@ -414,8 +428,9 @@ func (e *Executor) routeWithoutHardlink(idxs []int, ckptDir string) error {
 	return nil
 }
 
-// nativeLargeTask transfers or resumes one large file natively.
-func (e *Executor) nativeLargeTask(ctx context.Context, t *state.Task, ckptDir string) error {
+// nativeLargeTask transfers or resumes one large file natively, on sessions
+// leased from the stage's shared pool.
+func (e *Executor) nativeLargeTask(ctx context.Context, t *state.Task, ckptDir string, sp *stagePool) error {
 	ok, err := e.recheckBefore(t)
 	if err != nil {
 		return err
@@ -447,7 +462,8 @@ func (e *Executor) nativeLargeTask(ctx context.Context, t *state.Task, ckptDir s
 	completed := 0
 	defer func() { e.progressFileDone(label, completed) }()
 	opts := multistream.TransferOptions{
-		SFTP:           e.remote.SFTPConfig(),
+		SFTP:           sp.cfg,
+		Pool:           sp.pool,
 		Streams:        e.run.Config.Streams,
 		Workers:        e.run.Config.Streams,
 		ChunkSize:      nativeChunkSize,
@@ -506,7 +522,7 @@ func (e *Executor) nativeLargeTask(ctx context.Context, t *state.Task, ckptDir s
 		if err := e.completeTask(t); err != nil {
 			return err
 		}
-		e.removeRemoteTemp(ctx, result.TempPath)
+		e.removeRemoteTempWith(ctx, sp, result.TempPath)
 		return nil
 	}
 	// verify-size mode: the task stays running until the verification stage

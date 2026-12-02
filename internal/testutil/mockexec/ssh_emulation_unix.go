@@ -53,6 +53,15 @@ func SFTPServerAvailable() bool {
 // resume tests. Sequential starts make the counter file race-free.
 const envSFTPFailNth = "MOCKEXEC_SFTP_FAILNTH"
 
+// EnvSFTPFailFrom makes every SFTP subsystem invocation from the Nth on exit
+// 42 without serving: a server that accepts no more sessions.
+const EnvSFTPFailFrom = "MOCKEXEC_SFTP_FAILFROM"
+
+// EnvSFTPDieAfter makes every served SFTP session die abruptly (the server is
+// killed and the mock exits 255) once it has forwarded that many bytes from
+// the client: a deterministic "ssh died mid-session".
+const EnvSFTPDieAfter = "MOCKEXEC_SFTP_DIE_AFTER"
+
 // EnvSFTPNoExt makes the emulated SFTP server advertise no extensions at
 // all: the hardlink capability probe then reports unsupported.
 const EnvSFTPNoExt = "MOCKEXEC_SFTP_NOEXT"
@@ -104,6 +113,8 @@ func sshEmulation(args []string) (int, bool) {
 		case "-6", "-T", "-s":
 			i++
 		case "-p", "-o":
+			// -o carries the connection-multiplexing options and the
+			// BatchMode=yes that background SFTP dials use.
 			if i+1 >= len(args) {
 				return 0, false
 			}
@@ -304,14 +315,25 @@ func extractQuotedTokens(s string) []string {
 }
 
 // failNthSFTPSession reports whether this SFTP invocation should fail: the
-// envSFTPFailNth-th subsystem call in this record directory.
+// envSFTPFailNth-th subsystem call in this record directory, or any call
+// from the EnvSFTPFailFrom-th on.
 func failNthSFTPSession() bool {
-	nth := os.Getenv(envSFTPFailNth)
-	if nth == "" {
+	nth, from := os.Getenv(envSFTPFailNth), os.Getenv(EnvSFTPFailFrom)
+	if nth == "" && from == "" {
 		return false
 	}
-	var n, count int
-	if _, err := fmt.Sscanf(nth, "%d", &n); err != nil || n <= 0 {
+	var n, f, count int
+	if nth != "" {
+		if _, err := fmt.Sscanf(nth, "%d", &n); err != nil {
+			n = 0
+		}
+	}
+	if from != "" {
+		if _, err := fmt.Sscanf(from, "%d", &f); err != nil {
+			f = 0
+		}
+	}
+	if n <= 0 && f <= 0 {
 		return false
 	}
 	dir := os.Getenv(EnvRecordDir)
@@ -324,7 +346,7 @@ func failNthSFTPSession() bool {
 	}
 	count++
 	_ = os.WriteFile(p, []byte(strconv.Itoa(count)), 0o600)
-	return count == n
+	return count == n || (f > 0 && count >= f)
 }
 
 // serveSFTP runs the real OpenSSH sftp-server with our own stdin/stdout, so
@@ -339,11 +361,39 @@ func serveSFTP() int {
 	c.Stdin = os.Stdin
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
-	if err := c.Run(); err != nil {
+	var limit int64
+	if v := os.Getenv(EnvSFTPDieAfter); v != "" {
+		if _, err := fmt.Sscanf(v, "%d", &limit); err != nil {
+			limit = 0
+		}
+	}
+	if limit <= 0 {
+		if err := c.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "mockexec: sftp-server: %v\n", err)
+			return 2
+		}
+		return 0
+	}
+	c.Stdin = nil
+	stdin, err := c.StdinPipe()
+	if err != nil {
+		return 2
+	}
+	if err := c.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "mockexec: sftp-server: %v\n", err)
 		return 2
 	}
-	return 0
+	if _, err := io.CopyN(stdin, os.Stdin, limit); err != nil {
+		// The client ended the session before the limit: orderly exit.
+		_ = stdin.Close()
+		_ = c.Wait()
+		return 0
+	}
+	// Abrupt death: the server never sees an orderly EOF.
+	_ = c.Process.Kill()
+	_ = c.Wait()
+	fmt.Fprintln(os.Stderr, "mockexec: sftp session died")
+	return 255
 }
 
 // serveInMemNoExt serves an in-memory SFTP server that advertises no

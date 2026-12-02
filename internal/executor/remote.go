@@ -582,7 +582,8 @@ func (e *Executor) plannedBudget(out *PlanOutcome, jobs, streams, threshold int,
 	if err == nil {
 		smallBatch = len(batches)
 	}
-	sfwPeak = min(large, jobs)*streams + min(smallSFTP, jobs)
+	// Each native stage holds one shared pool (see nativePoolSessions).
+	sfwPeak = nativePoolSessions(large, jobs, streams) + nativePoolSessions(smallSFTP, jobs, 1)
 	execPeak = min(smallBatch, jobs)
 	if conservative > 0 {
 		execPeak++
@@ -683,7 +684,7 @@ func (e *Executor) precheckDaemonRun(run *state.Run) error {
 		}
 	}
 	batches, _ := partition.Pack(fpsync, partition.Config{MaxFiles: jobs, MaxBytes: run.Config.LargeThreshold})
-	sfwPeak := min(large, jobs)*streams + min(smallSFTP, jobs)
+	sfwPeak := nativePoolSessions(large, jobs, streams) + nativePoolSessions(smallSFTP, jobs, 1)
 	execPeak := min(len(batches), jobs) + btoi(conservative > 0)
 	needExec := run.Config.Mirror
 	if len(batches) > 0 || conservative > 0 {
