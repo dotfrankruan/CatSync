@@ -248,7 +248,9 @@ func TestQUICConcurrentSFTPStreamsAndControl(t *testing.T) {
 			})
 			c := bootstrapQUIC(t, ts)
 			var wg sync.WaitGroup
-			errs := make(chan error, n)
+			// Room for every stream error plus every control RPC error, so
+			// no sender blocks before wg.Wait.
+			errs := make(chan error, n+8)
 			for i := 0; i < n; i++ {
 				wg.Add(1)
 				go func() {
