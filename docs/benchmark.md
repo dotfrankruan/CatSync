@@ -113,8 +113,9 @@ catsync copy --transport <mode> --jobs 4 --streams 4 \
 - Timing phases are opt-in (`CATSYNC_BENCH_TIMING`): bootstrap, authenticated
   data control, handoff, SSH close, client close. Newer builds also write one
   `data_dial` event per data connection with `transport`, `channel`,
-  `duration_us`, and `resumed` (TLS session resumption). The runs below came
-  from builds without these events.
+  `duration_us`, and `resumed` (TLS session resumption), plus `error` and
+  `reason` when a dial fails. The runs below came from builds without these
+  events.
 - Local child CPU is measured with `getrusage`. Remote CPU/RSS were not sampled.
 - NIC counters come from a supplemental 16 MiB probe; they include bootstrap
   and observation SSH traffic.

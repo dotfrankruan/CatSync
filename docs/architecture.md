@@ -181,9 +181,10 @@ each rsync exec channel. Two mechanisms make the extra connections cheaper:
   and both signatures, and still runs a fresh ECDHE exchange (`psk_dhe_ke`
   only). It saves CPU and handshake bytes, not round trips: full and resumed
   TLS 1.3 handshakes are both 1-RTT.
-- **HTTP keep-alive for control RPCs.** RPCs reuse an idle pinned connection
-  for up to 30 s (the server's HTTP idle timeout is 60 s), with at most 8
-  idle connections.
+- **HTTP keep-alive for control RPCs.** RPCs reuse one idle pinned
+  connection for up to 30 s (the server's HTTP idle timeout is 60 s). Most
+  RPCs are sequential. When up to `--jobs` per-file RPCs run at once, the
+  extra connections close after their response, as before keep-alive.
 
 Resumption keeps the security model unchanged:
 
@@ -213,16 +214,48 @@ Resumption keeps the security model unchanged:
 Keep-alive does not change drain or liveness. `rpcActive` counts RPC
 handlers, not connections. DRAINING closes idle connections together with
 everything else. The "control channel silent" check depends on SSH pings or
-detached heartbeat RPCs, not on connection activity. Idle connections still
-count toward `MaxConns`, and the server's idle monitor still closes them.
+detached heartbeat RPCs, not on connection activity.
+
+The idle RPC connection holds one slot of the server's global `--max-conns`
+budget. It never blocks a data connection: when the budget is full, the
+server closes the least recently used idle RPC connection to admit the new
+one. It never closes an RPC connection with a request in progress, or an
+SFTP or exec connection. Before a direct-TCP transfer starts, the client
+checks that the planned SFTP and exec peak, plus `--jobs` + 1 control RPC
+connections (one per-file RPC per job, and one for sequential RPCs and the
+heartbeat), fits `--max-conns`. If it does not, the run fails with
+`CONNECTION_LIMIT` before anything is written.
+
 The server can close an idle connection just as the client sends a request
-on it. Every RPC is idempotent and marked as replayable, so `net/http`
-retries it on a fresh connection; the marker header is never sent.
+on it: at its HTTP idle timeout, when `--idle-timeout` is shorter than the
+client's 30 s (the client does not learn `--idle-timeout`), when it evicts
+the connection at `--max-conns`, or while draining. `net/http` then retries
+the request on a fresh connection, but only for routes marked replayable,
+and possibly after the server already ran the handler, because the whole
+request may have been written before the close. Each route therefore has an
+explicit decision in `internal/daemon/rpc_replay.go`, with the reason a
+second run is safe. Today all nine routes are replayable: the read-only
+routes, `mkdir` (`MkdirAll`), `metadata` (absolute values), `handoff`
+(compare-and-swap), `heartbeat`, and `bye`. Streaming routes are retried
+only before the first response byte. A route without a decision is not
+retried, and a test fails until one is added. The marker is a zero-length
+`Idempotency-Key` header, which `net/http` never sends.
+
+A data dial that fails reports what happened. `TLS_PEER_MISMATCH` means a
+trust check failed: the pin, the pinned chain, a TLS alert from the server,
+or a peer that does not speak TLS. A connection the server closed before
+the handshake (budget full, handshake timeout, or shutting down), a
+cancellation, or a timeout is `CONTROL_CHANNEL_LOST`, and the message names
+the possible causes.
 
 With `CATSYNC_BENCH_TIMING`, every data connection (TCP) or SFTP/exec stream
 (QUIC) adds a `data_dial` event with `transport`, `channel`, `duration_us`,
-`resumed`, and on failure an error code. The fields are additive; the phase
-events are unchanged.
+and `resumed`. A failed dial also has `error` (the protocol code) and
+`reason`: `peer_closed`, `cancelled`, `timeout`, `connect_failed`,
+`pin_mismatch`, `cert_rejected`, `tls_rejected`, `alpn_mismatch`,
+`handshake_failed`, or `client_closing` for a dial that failed after the
+client began closing. The fields are additive; the phase events are
+unchanged.
 
 ### SSH bootstrap lifecycle handoff
 
