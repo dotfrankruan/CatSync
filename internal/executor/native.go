@@ -51,7 +51,8 @@ func legacyCheckpointName(ckptDir, rel string) string {
 // compatibility with existing runs.
 //
 // All files of the stage share one SFTP session pool (nativePoolSessions):
-// sessions are dialed once per stage, sequentially, and ramp up while the
+// sessions are dialed once per stage (logins that may prompt one at a time,
+// non-prompting background logins a few at once) and ramp up while the
 // first files already copy; each file leases up to --streams of them,
 // exclusively whenever the pool allows, and opens its own handles. The
 // hardlink probe runs on the pool's first session before anything else is

@@ -112,19 +112,42 @@ one shared session pool (`multistream.SessionPool`) for the whole stage:
   for the next one instead of sharing. Every session that becomes idle (dialed
   late, freed by a finished file, or a replacement) goes to the running file
   furthest below its share and joins it mid-copy, unless a file still to
-  come needs it. Only a file that has no session at all while the pool can no
+  come needs it. A file that already has a session also leaves one idle
+  session for each file of its wave still to come (`--jobs` slots not yet
+  taken), so the next file starts at once instead of waiting for the ramp. Only a file that has no session at all while the pool can no
   longer grow shares one (the least-used), which happens only when the
   running files ask for more sessions than are live. A file never gives a
   session back before it finishes. Copy workers borrow whichever of the
   file's handles is free.
-- **Ramp-up.** One dialer dials sessions strictly one at a time, so the pool's
-  own logins never have two prompts pending. The hardlink probe and every
-  other routing decision use only the first session; the rest of the pool is
-  dialed after routing (`SessionPool.Warm`, called before any file of the
-  stage starts). Copying starts as soon as the pool is ready (see the next
-  item); the remaining sessions join running files in the background, and new
-  handles join the file's writer/reader pool while chunks are copying. When
-  the work finishes first, the pending dial is aborted and reaped.
+- **Ramp-up.** Every dial that may prompt runs alone: the first session, the
+  BatchMode probe, and every dial of the eager ramp are dialed strictly one at
+  a time, so the pool's own logins never have two prompts pending. The
+  hardlink probe and every other routing decision use only the first
+  session; the rest of the pool is dialed after routing (`SessionPool.Warm`,
+  called before any file of the stage starts). Copying starts as soon as the
+  pool is ready (see the next item); the remaining sessions join running
+  files in the background, and new handles join the file's writer/reader
+  pool while chunks are copying. When the work finishes first, the pending
+  dials are aborted and reaped.
+- **Concurrent background dials.** Background dials cannot prompt (BatchMode,
+  or the daemon transport), so up to `SFTPConfig.DialConcurrency` of them run
+  at once, each with its own BatchMode deadline; the default is 4
+  (`DefaultDialConcurrency`). sshd's default `MaxStartups 10:30:100` starts
+  dropping new connections at random once 10 are unauthenticated at the same
+  time, counted over all clients; 4 per pool keeps two overlapping pools at
+  8 and leaves room for the per-file ssh helpers and other users, and with
+  the default `--streams 4` it brings one file's sessions up in one login
+  round trip. On the daemon's TCP transport every session is a TLS handshake
+  that holds one of the server's `MaxPendingHandshake` slots (a connection
+  that finds none free is closed at once), and control RPCs take slots too,
+  so the bound there is also at most half the advertised limit (1 for a
+  limit of 2 or 3). QUIC SFTP streams take no handshake slot and use the
+  default. A dial is counted against the pool size from the moment it is
+  reserved until its session is reaped, and a finished dial joins the pool in
+  the same step that frees its slot, so live sessions, dials in flight, and
+  lost sessions still being reaped never add up to more than the pool size.
+  A per-dial admission hook (a global connection budget) fits between the
+  reservation and the dial, before its deadline starts.
 - **Interactive authentication.** The first session is dialed exactly as
   before and may prompt. For system ssh, `Warm` then dials a probe with
   `-o BatchMode=yes`. If the probe authenticates, nothing in the
@@ -144,9 +167,13 @@ one shared session pool (`multistream.SessionPool`) for the whole stage:
   BatchMode and are not covered by this rule.
 - **Failures.** The pool's first session failing fails the stage's tasks with
   the cause (checkpoints kept; an authentication cause still triggers
-  `--on-auth-failure retry`). A later dial failing only stops the ramp: the
-  stage continues on fewer sessions and prints one warning; the pool does not
-  retry it. A session that ends on its own (ssh exits, data connection closes)
+  `--on-auth-failure retry`). A later dial failing only stops the ramp: no
+  new dial starts, the stage continues on fewer sessions, and the pool does
+  not retry. Concurrent dials that were already in flight are not aborted:
+  each finishes under its own deadline and, if it logs in, joins the pool
+  (they started before the failure was known, and aborting them would not
+  undo the connection attempt). Each failed dial prints one warning, so
+  several concurrent failures print several. A session that ends on its own (ssh exits, data connection closes)
   is reaped and never handed out again. Every file holding a handle on it
   fails, keeps its checkpoint, and resumes later; because sessions are
   exclusive unless the pool is oversubscribed, that is normally one file. In
@@ -159,8 +186,10 @@ one shared session pool (`multistream.SessionPool`) for the whole stage:
   file, not the handle), and a handle that joined late is one more handle to
   the same object. Joining stops before the final sync and close, so both
   cover every handle the file added.
-- **Cancellation.** Cancelling the run closes every session's read end and
-  reaps every ssh process, including one that is still dialing.
+- **Cancellation.** Cancelling the run (or closing the pool) closes every
+  session's read end, aborts every dial in flight, and reaps every ssh
+  process, including those still dialing. A dial that completes during Close
+  is shut down instead of joining the pool.
 
 Setting `CATSYNC_BENCH_TIMING` to a path appends per-session dial start/ready
 and per-file first-write/first-chunk events (JSON lines, no paths or

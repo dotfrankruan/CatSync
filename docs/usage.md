@@ -178,11 +178,19 @@ a native stage, CatSync guarantees:
   `-o BatchMode=yes`. If it logs in (agent, unencrypted key, certificate,
   `ControlMaster`), the other sessions are opened in the background with
   BatchMode while files copy; ssh then fails instead of asking for a password,
-  passphrase, or host-key confirmation. If the check fails, or has not
-  finished after 5 seconds plus twice the first login's time, CatSync prints a
-  note and opens all remaining sessions up front, one at a time, before any
-  file starts. ssh may prompt for each of them.
-- No two SFTP logins of a stage run at the same time.
+  passphrase, or host-key confirmation. Up to 4 of these background logins
+  run at the same time (below sshd's default `MaxStartups` of 10
+  unauthenticated connections). The daemon transport, which never prompts,
+  also opens up to 4 at once; over TCP at most half of catsyncd's
+  `--max-pending-handshakes`, because the server closes a connection that
+  finds every handshake slot taken. If the check fails, or has not finished
+  after 5 seconds plus twice the first login's time, CatSync prints a note
+  and opens all remaining sessions up front, one at a time, before any file
+  starts. ssh may prompt for each of them.
+- A login that may prompt never runs at the same time as another SFTP login
+  of the stage: the first session, the BatchMode check, and every up-front
+  session are opened one at a time. Only BatchMode logins, which cannot
+  prompt, run concurrently.
 
 Not covered by that guarantee:
 
