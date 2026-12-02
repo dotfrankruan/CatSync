@@ -141,7 +141,7 @@ Completions list commands and flags, generated from the real flag set.
 | `--verify` | `auto` | `auto`, `none`, `size`, or `sha256`. |
 | `--dry-run` | off | Transfer nothing; `sync` also previews deletions. |
 | `--jobs N` | 4 | Concurrent files/batches; capped at 64. |
-| `--streams N` | 4 | SFTP sessions per large file; capped at 64. |
+| `--streams N` | 4 | SFTP sessions per large file (from a shared pool); capped at 64. |
 | `--large-threshold SIZE` | `512MiB` | Size at or above which a file is “large”. |
 | `--port N` | ssh config | Explicit SSH port; persisted for resume. |
 | `--ipv6` | off | Restrict SSH/SFTP/rsync to IPv6. |
@@ -157,8 +157,25 @@ Options can appear before, between, or after operands. `--` ends option parsing.
 Raw `--delete` is rejected; choose `copy` or `sync` explicitly.
 
 **Parallelism.** `--jobs` bounds concurrent files/batches; `--streams` bounds
-SFTP sessions for one large file. Both default to 4 and are capped at 64. An
-estimated peak above 64 connections prints one warning but is not refused.
+SFTP sessions for one large file. Both default to 4 and are capped at 64.
+
+The native stage dials its SFTP sessions once and shares them across files:
+at most `min(large files, --jobs) × --streams` sessions, capped at 64. A plan
+that asks for more (for example `--jobs 8 --streams 16`) prints one warning
+naming the cap and proceeds. Copying starts after the first session (plus one
+BatchMode check, below) is up; the remaining sessions are added while data
+flows, so a small file may finish before all of them exist.
+
+**Passwords, passphrases, and PINs.** At most one SSH prompt is ever pending.
+The first SFTP session is opened exactly like a normal `ssh` and may prompt.
+CatSync then opens a second session with `-o BatchMode=yes`. If that works
+(agent, unencrypted key, certificate, `ControlMaster`), every later session is
+also opened with BatchMode in the background and can never prompt. If it
+fails, CatSync opens all sessions up front, one prompt at a time, before any
+data moves. A password-only login therefore sees one failed BatchMode attempt
+per stage in the server log. BatchMode may not stop a security key that needs
+a touch for every login from waiting for one; with such keys use an agent that
+caches the touch, `ControlMaster`, or `--streams 1`.
 
 ### SSH connection sharing
 
@@ -275,7 +292,7 @@ master that outlives the session.
 
 | Mode | Selection | Data path | SSH after handoff |
 | --- | --- | --- | --- |
-| SSH | default | one SSH/SFTP connection per stream; short commands share one master | N/A |
+| SSH | default | one SSH/SFTP connection per stream, shared across files; short commands share one master | N/A |
 | Daemon direct TCP | `--transport daemon` | pinned mTLS TCP | Can exit |
 | Daemon direct QUIC | `... --daemon-transport quic` | pinned QUIC TLS 1.3 | Can exit; experimental |
 | Daemon SSH-forward | `... --daemon-bootstrap ssh-forward` | mTLS inside SSH tunnel | Required |
@@ -417,7 +434,8 @@ bypasses SSH authentication.
 | Symptom | Fix |
 | --- | --- |
 | `Permission denied` after a while | Expired credentials. Re-authenticate and resume, or use `--on-auth-failure retry`. |
-| `--jobs`/`--streams` seem ignored | `--streams` parallelizes one file; `--jobs` parallelizes files. Both cap at 64. |
+| `--jobs`/`--streams` seem ignored | `--streams` parallelizes one file; `--jobs` parallelizes files. Both cap at 64, and the native stage shares at most 64 SFTP sessions in total. Small files can finish before every session is up. |
+| `could not add SFTP session N ... continuing with fewer sessions` | A later session failed (server `MaxStartups`/`MaxSessions`, or a BatchMode login was refused). The transfer continues on the sessions it has. |
 | Large file planned for rsync | Native multistream handles new files only. Existing/unknown destinations use rsync. |
 | `rsync: unrecognized option '--acls'` on macOS | System rsync is openrsync. Install GNU rsync and put it first in `PATH`. |
 | `sync` refuses to delete | Reconciliation only starts after every transfer stage succeeds. |

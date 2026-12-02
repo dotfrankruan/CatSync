@@ -83,8 +83,8 @@ remote helper is required.
 1. Plan deterministic chunks and persist a local checkpoint before any remote
    write.
 2. Create an exclusive same-directory temp object; preallocate and sync.
-3. Copy ranges over sequential SFTP sessions; each chunk crosses a remote fsync
-   barrier before it enters the checkpoint.
+3. Copy ranges over the stage's shared SFTP sessions (see below); each chunk
+   crosses a remote fsync barrier before it enters the checkpoint.
 4. Recheck the source, publish with `hardlink@openssh.com` without overwriting
    an existing destination path.
 5. Verify final size and mtime.
@@ -92,6 +92,60 @@ remote helper is required.
 `hardlink@openssh.com` is required for native uploads; POSIX rename is never
 used for publish. Resume validates the checkpoint and temp object, skips
 durable ranges, and fails closed if the identity no longer matches.
+
+#### SFTP session lifecycle
+
+Each native stage (native-large and native-small, uploads and downloads) owns
+one shared session pool (`multistream.SessionPool`) for the whole stage:
+
+- **Size.** `min(files, --jobs) × --streams`, capped at 64
+  (`MaxSFTPStreams`); native-small uses one stream per file. The stage never
+  holds more live SFTP sessions than that, counting a dial in flight. The
+  hardlink probe and the remote temp cleanup use pool sessions, so they add
+  none. The connection warning and the daemon capacity check use the same
+  number.
+- **Sharing.** Each file leases up to `--streams` sessions, least used first,
+  and opens its own SFTP handles on them. A session that comes up later is
+  handed to the file furthest below its `--streams`. Copy workers borrow
+  whichever of the file's handles is free.
+- **Ramp-up.** One dialer dials sessions strictly one at a time, so at most one
+  interactive prompt can be pending per pool. Copying starts as soon as the
+  pool is ready (see the next item); the remaining sessions join running files
+  in the background, and new handles join the file's writer/reader pool while
+  chunks are copying. When the work finishes first, the pending dial is
+  aborted and reaped.
+- **Interactive authentication.** The first session is dialed exactly as
+  before and may prompt. For system ssh, the second session is a foreground
+  probe with `-o BatchMode=yes`. If the probe authenticates, nothing in the
+  configuration needs input: the pool is ready, and every later dial also
+  uses BatchMode (it fails instead of prompting) and keeps ssh's stderr off
+  the terminal. If the probe fails for any reason, the pool falls back to the
+  historical behavior: every session is dialed in the foreground without
+  BatchMode before any file copies, so prompts appear one at a time and never
+  while transfer progress is drawn. The daemon transport never prompts and
+  always ramps in the background. Upload stages reach readiness through the
+  hardlink probe; download stages establish the pool before the first file
+  starts.
+- **Failures.** The pool's first session failing fails the stage's tasks with
+  the cause (checkpoints kept; an authentication cause still triggers
+  `--on-auth-failure retry`). A later dial failing only stops the ramp: the
+  stage continues on fewer sessions and prints one warning; the pool does not
+  retry it. A session that ends on its own (ssh exits, data connection closes)
+  is reaped and never handed out again; files using it fail exactly as they
+  did with private sessions, keep their checkpoints, and resume later. In
+  background mode the pool dials a replacement. A handle that joins late and
+  finds the temp or source no longer matching the plan stops that file.
+- **Durability.** Unchanged: a chunk is checkpointed only after an fsync
+  through one of the file's handles succeeds (the server's fsync covers the
+  file, not the handle), and a handle that joined late is one more handle to
+  the same object. Joining stops before the final sync and close, so both
+  cover every handle the file added.
+- **Cancellation.** Cancelling the run closes every session's read end and
+  reaps every ssh process, including one that is still dialing.
+
+Setting `CATSYNC_BENCH_TIMING` to a path appends per-session dial start/ready
+and per-file first-write/first-chunk events (JSON lines, no paths or
+identities) next to the daemon bootstrap phases.
 
 ### rsync
 

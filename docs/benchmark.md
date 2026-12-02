@@ -112,10 +112,11 @@ catsync copy --transport <mode> --jobs 4 --streams 4 \
 - Success requires exit 0 and the client’s `--verify sha256` gate.
 - Timing phases are opt-in (`CATSYNC_BENCH_TIMING`): bootstrap, authenticated
   data control, handoff, SSH close, client close. Newer builds also write one
-  `data_dial` event per data connection with `transport`, `channel`,
+  `data_dial` event per daemon data connection with `transport`, `channel`,
   `duration_us`, and `resumed` (TLS session resumption), plus `error` and
-  `reason` when a dial fails. The runs below came from builds without these
-  events.
+  `reason` when a dial fails, and SFTP session dial start/ready and
+  first-write events. The runs below came from builds without these events
+  and predate the shared per-stage session pool.
 - Local child CPU is measured with `getrusage`. Remote CPU/RSS were not sampled.
 - NIC counters come from a supplemental 16 MiB probe; they include bootstrap
   and observation SSH traffic.
