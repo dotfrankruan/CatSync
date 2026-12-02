@@ -137,9 +137,12 @@ func (s *poolSession) shutdown() error {
 // # Ramp-up
 //
 // One dialer goroutine dials sessions strictly one after another — never two
-// at the same time — so at most one interactive prompt can ever be pending
-// per pool. The first session is dialed exactly as before (it may prompt).
-// What happens next depends on whether the configuration can prompt:
+// at the same time — so the pool's own dials can never have two prompts
+// pending. The first session is dialed exactly as before (it may prompt).
+// It alone answers AcquireFirst, which routing decisions (the hardlink
+// capability probe) use, so a stage that is routed elsewhere never dials a
+// second session. The rest of the pool is dialed only once Warm or Acquire
+// asks for it, and how depends on whether the configuration can prompt:
 //
 //   - The daemon transport (SFTPConfig.Dial) never prompts. Leases are
 //     granted as soon as the first session is up, and the remaining sessions
@@ -151,25 +154,57 @@ func (s *poolSession) shutdown() error {
 //     dial fails instead of prompting. If the probe fails for any reason, the
 //     pool falls back to the historical eager behavior: the remaining
 //     sessions are dialed in the foreground without BatchMode (prompting in
-//     turn, as before) and leases are granted only after that batch.
+//     turn, as before) and leases are granted only after that batch. Callers
+//     run Warm before per-file progress output starts, so those prompts come
+//     first.
+//   - A BatchMode dial (the probe or a background dial) that has not
+//     finished within nonInteractiveDialGrace plus twice the first session's
+//     dial time is aborted and counts as failed. Under BatchMode OpenSSH
+//     still waits for a security-key touch, without printing anything, so
+//     this bounds that wait: a timed-out probe selects the eager ramp, and a
+//     timed-out background dial stops the ramp.
 //
 // Background dials never print ssh's stderr; their failures are reported
 // through SFTPConfig.OnEvent with the captured stderr in the error.
+//
+// # Distribution
+//
+// File leases (Acquire) get sessions, not slots: each concurrently active
+// file aims for an even share of the pool (water-filled over the active
+// leases plus the leases ExpectLeases says are still coming, never more than
+// its want), and a file holds a session exclusively whenever possible:
+//
+//   - A new lease takes idle sessions up to its share. With no idle session
+//     and the pool still ramping in the background, it waits for the next
+//     session instead of sharing a busy one.
+//   - Every session that becomes idle — dialed late, released by a finished
+//     file, or a replacement — goes to the active lease furthest below its
+//     share, which picks it up mid-copy (Lease.Follow, AddClient).
+//   - Only a lease that has no session at all, while no idle session exists
+//     and the pool cannot grow, shares one: the least-used live session.
+//     That happens only when the active leases ask for more sessions than
+//     are live, and it keeps the number of files a lost session fails as
+//     small as the pool allows.
+//
+// A lease never gives a session back before Release, so a share is reached
+// by adding sessions, never by taking them from a running file.
 //
 // # Failure semantics
 //
 //   - The first session of an attempt failing fails every Acquire waiting
 //     on that attempt, exactly like a failed WithClients. The next Acquire
-//     starts a new attempt.
+//     starts a new attempt. In eager mode a new attempt redials only that
+//     first session, so it prompts at most once.
 //   - Any later dial failing (background or eager) stops the ramp: the pool
 //     keeps the sessions it has, reports EventDialFailed, and never retries
 //     ramp dials, so a server-side session limit cannot cause a dial storm.
 //   - A session that ends on its own is reaped, reported as
-//     EventSessionLost, and never handed out again. Files already using it
-//     see I/O errors and fail exactly as they would have with a private
-//     session; no chunk on it can be checkpointed, because the durability
-//     barrier (fsync) fails too. In background mode the pool dials a
-//     replacement unless the ramp was stopped.
+//     EventSessionLost, and never handed out again. Every file holding a
+//     handle on it sees I/O errors and fails (normally one file, because
+//     sessions are exclusive; more only when the pool had to share); no
+//     chunk on it can be checkpointed, because the durability barrier
+//     (fsync) fails too. In background mode the pool dials a replacement
+//     unless the ramp was stopped.
 //
 // The pool never holds more than size sessions, counting a dial in flight.
 // Every process (including one still dialing) is reaped by Close or by
@@ -199,6 +234,21 @@ type SessionPool struct {
 	rampDone   bool // a later dial failed: no more ramp dials
 	closed     bool
 	stats      PoolStats
+
+	// wantRamp is set by the first Warm or Acquire: the dialer may go past
+	// the first session (probe, then ramp). Until then the pool holds at
+	// most one session, enough for AcquireFirst.
+	wantRamp bool
+	// eagerDone records that the eager (prompting) ramp ran once; a later
+	// fresh attempt redials only its first session.
+	eagerDone bool
+	// firstDial is how long the pool's first successful dial took; it
+	// scales the BatchMode dial deadline.
+	firstDial time.Duration
+	// seq orders leases by creation; acquired counts file leases created.
+	seq, acquired int
+	// planTotal and planConcurrent come from ExpectLeases.
+	planTotal, planConcurrent int
 
 	dialWG  sync.WaitGroup
 	watchWG sync.WaitGroup
@@ -285,11 +335,64 @@ func (p *SessionPool) notePeakLocked() {
 	}
 }
 
-// Acquire returns a lease on up to want sessions (clamped to 1..size). It
-// waits until the pool is ready: the first session is up and, for ssh, the
-// interactive-auth decision is made (see SessionPool). It never waits for a
-// background ramp. The lease's primary session is the least-used live one.
+// acquireKind selects what acquire waits for and returns.
+type acquireKind int
+
+const (
+	// acquireFile: a file lease (Acquire), after the pool is ready.
+	acquireFile acquireKind = iota
+	// acquireFirst: a one-session lease (AcquireFirst) on the first session.
+	acquireFirst
+	// acquireWarm: no lease (Warm); only wait until the pool is ready.
+	acquireWarm
+)
+
+// Acquire returns a lease for one file transfer on up to want sessions
+// (clamped to 1..size). It starts the ramp if Warm has not, and waits until
+// the pool is ready: the first session is up and, for ssh, the
+// interactive-auth decision is made and acted on (in eager mode, every
+// session is dialed; see SessionPool). It never waits for a background ramp
+// to finish, but a lease that would otherwise have to share a busy session
+// waits for the next one the ramp brings up. Sessions assigned after Acquire
+// returns are delivered through Follow.
 func (p *SessionPool) Acquire(ctx context.Context, want int) (*Lease, error) {
+	return p.acquire(ctx, want, acquireFile)
+}
+
+// AcquireFirst returns a one-session lease for a short operation that only
+// needs a working session, such as a capability probe or a cleanup. It
+// needs only the pool's first session: it never starts the probe or the
+// ramp, so routing a stage costs one dial (and at most one prompt). Its
+// session may be one that file leases use as well.
+func (p *SessionPool) AcquireFirst(ctx context.Context) (*Lease, error) {
+	return p.acquire(ctx, 1, acquireFirst)
+}
+
+// Warm starts the ramp and waits until file leases can be granted: after
+// the BatchMode probe in background mode, after every session is dialed in
+// eager mode (where ssh may prompt for each). Callers run it after routing
+// and before per-file progress output, so no prompt appears once files
+// copy. A failure of the pool's first session is returned like Acquire's.
+func (p *SessionPool) Warm(ctx context.Context) error {
+	_, err := p.acquire(ctx, 1, acquireWarm)
+	return err
+}
+
+// ExpectLeases tells the pool that about total file leases will be
+// acquired over its life, at most concurrent of them at once (for a stage:
+// its file count and --jobs). Until they have all been acquired, shares are
+// computed as if the missing leases were already active, so the first files
+// cannot take the sessions that the next files would need, and a file that
+// finishes leaves its sessions to the next file instead of to running ones.
+// Without it, shares are computed over the active leases only.
+func (p *SessionPool) ExpectLeases(total, concurrent int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.planTotal, p.planConcurrent = max(total, 0), max(concurrent, 0)
+	p.rebalanceLocked()
+}
+
+func (p *SessionPool) acquire(ctx context.Context, want int, kind acquireKind) (*Lease, error) {
 	if ctx == nil {
 		return nil, errors.New("multistream: nil context")
 	}
@@ -298,30 +401,67 @@ func (p *SessionPool) Acquire(ctx context.Context, want int) (*Lease, error) {
 		return nil, fmt.Errorf("multistream: sftp sessions cancelled before starting: %w", err)
 	}
 	p.mu.Lock()
+	if kind != acquireFirst {
+		p.wantRamp = true
+	}
 	myGen := -1
+	// pending is this caller's file lease while it waits for its first
+	// session; it is registered so the pool can hand it one.
+	var pending *Lease
+	drop := func() {
+		if pending != nil {
+			p.dropLeaseLocked(pending)
+			pending = nil
+		}
+	}
 	for {
 		if p.closed {
+			drop()
 			p.mu.Unlock()
 			return nil, ErrSessionPoolClosed
 		}
 		if err := p.ctx.Err(); err != nil {
+			drop()
 			p.mu.Unlock()
 			return nil, fmt.Errorf("multistream: sftp sessions interrupted: %w", err)
 		}
-		if p.ready && len(p.live) > 0 {
-			l := p.newLeaseLocked(want)
-			p.mu.Unlock()
-			return l, nil
+		usable := len(p.live) > 0 && (kind == acquireFirst || p.ready)
+		if usable {
+			switch kind {
+			case acquireWarm:
+				p.mu.Unlock()
+				return nil, nil
+			case acquireFirst:
+				l := p.newFirstLeaseLocked()
+				p.mu.Unlock()
+				return l, nil
+			}
+			if pending == nil {
+				pending = p.newLeaseLocked(want)
+			}
+			if len(pending.assigned) > 0 {
+				l := pending
+				p.mu.Unlock()
+				return l, nil
+			}
+		} else {
+			drop()
 		}
 		// An attempt this caller waited for (or a later one) failed.
 		if myGen >= 0 && p.failedGen >= myGen {
+			drop()
 			err := p.failErr
 			p.mu.Unlock()
 			return nil, err
 		}
 		if !p.dialing {
-			p.startDialerLocked(true)
-			myGen = p.gen
+			if len(p.live) == 0 {
+				p.startDialerLocked(true)
+				myGen = p.gen
+			} else if !usable {
+				// The first session is up; go on to the probe and ramp.
+				p.startDialerLocked(false)
+			}
 		} else if myGen < 0 {
 			myGen = p.gen
 		}
@@ -330,6 +470,9 @@ func (p *SessionPool) Acquire(ctx context.Context, want int) (*Lease, error) {
 		select {
 		case <-ch:
 		case <-ctx.Done():
+			p.mu.Lock()
+			drop()
+			p.mu.Unlock()
 			return nil, fmt.Errorf("multistream: sftp sessions interrupted: %w", ctx.Err())
 		case <-p.ctx.Done():
 		}
@@ -374,9 +517,17 @@ func (p *SessionPool) dial(batch, ramp, background, probe bool) (*poolSession, e
 	if batch && argv != nil {
 		argv = batchModeArgv(argv)
 	}
+	began := time.Now()
+	deadline := p.armBatchDeadline(batch, ramp, probe, cancel)
 	// A BatchMode dial cannot prompt, so its stderr is never needed on the
 	// terminal; a failure carries it in the error instead.
 	s, err := p.cfg.startSessionQuiet(dctx, argv, batch || background || probe)
+	if deadline.expired() {
+		if err == nil {
+			_ = s.close()
+		}
+		err = fmt.Errorf("%w after %v: ssh did not finish a BatchMode login (a security key may be waiting for a touch)", errDialTimeout, deadline.d)
+	}
 
 	p.mu.Lock()
 	p.dialCancel = nil
@@ -384,6 +535,8 @@ func (p *SessionPool) dial(batch, ramp, background, probe bool) (*poolSession, e
 	stopping := p.closed || p.ctx.Err() != nil
 	if err != nil {
 		p.stats.Failed++
+	} else if p.firstDial == 0 {
+		p.firstDial = max(time.Since(began), time.Nanosecond)
 	}
 	p.mu.Unlock()
 	if err != nil {
@@ -414,13 +567,69 @@ func (p *SessionPool) addLocked(s *poolSession) bool {
 	p.notePeakLocked()
 	p.watchWG.Add(1)
 	go p.watch(s)
-	p.assignIdleLocked()
+	p.rebalanceLocked()
 	p.broadcastLocked()
 	return true
 }
 
+// errDialTimeout marks a BatchMode dial aborted by its deadline.
+var errDialTimeout = errors.New("multistream: sftp session dial timed out")
+
+// nonInteractiveDialGrace is the fixed part of the BatchMode dial deadline
+// (see SessionPool); the variable part is twice the first session's dial
+// time, so a slow link or server gets proportionally more time.
+var nonInteractiveDialGrace = 5 * time.Second
+
+// dialDeadline aborts one BatchMode dial that takes too long.
+type dialDeadline struct {
+	d     time.Duration
+	timer *time.Timer
+	mu    sync.Mutex
+	done  bool
+	fired bool
+}
+
+// armBatchDeadline starts the deadline of a BatchMode probe or ramp dial
+// over ssh; other dials (the first session, eager dials that may prompt,
+// the daemon transport) get none. On expiry it calls cancel, which aborts
+// and reaps the dial.
+func (p *SessionPool) armBatchDeadline(batch, ramp, probe bool, cancel context.CancelFunc) *dialDeadline {
+	dl := &dialDeadline{}
+	if !batch || p.argv == nil || (!ramp && !probe) {
+		return dl
+	}
+	p.mu.Lock()
+	dl.d = nonInteractiveDialGrace + 2*p.firstDial
+	p.mu.Unlock()
+	dl.timer = time.AfterFunc(dl.d, func() {
+		dl.mu.Lock()
+		defer dl.mu.Unlock()
+		if dl.done {
+			return
+		}
+		dl.fired = true
+		cancel()
+	})
+	return dl
+}
+
+// expired stops the deadline and reports whether it aborted the dial.
+func (dl *dialDeadline) expired() bool {
+	if dl.timer == nil {
+		return false
+	}
+	dl.mu.Lock()
+	dl.done = true
+	fired := dl.fired
+	dl.mu.Unlock()
+	dl.timer.Stop()
+	return fired
+}
+
 // dialer is the only goroutine that dials. It runs one attempt (fresh) or
-// one ramp continuation, then exits.
+// one continuation, then exits. Until Warm or Acquire sets wantRamp it
+// stops after the first session; a later continuation runs the probe and
+// the ramp.
 func (p *SessionPool) dialer(gen int, fresh bool) {
 	defer p.dialWG.Done()
 	finish := func(err error) {
@@ -428,13 +637,18 @@ func (p *SessionPool) dialer(gen int, fresh bool) {
 		p.dialing = false
 		switch {
 		case len(p.live) > 0:
-			p.ready = true
+			if p.wantRamp && p.mode != rampUndecided {
+				p.ready = true
+			}
 		case fresh:
 			if err == nil {
 				err = errors.New("multistream: sftp sessions ended during setup")
 			}
 			p.failedGen, p.failErr = gen, err
 		}
+		// Leases waiting for a session the ramp will no longer bring
+		// share one now.
+		p.rebalanceLocked()
 		p.broadcastLocked()
 		p.mu.Unlock()
 	}
@@ -465,21 +679,43 @@ func (p *SessionPool) dialer(gen int, fresh bool) {
 			finish(nil)
 			return
 		}
-		if mode == rampUndecided {
-			mode = p.decideMode()
-		}
 	}
 
-	if mode == rampBackground {
+	// Routing (AcquireFirst) needs only the first session; the probe and
+	// the ramp wait until a caller asks for the rest of the pool.
+	p.mu.Lock()
+	wantRamp := p.wantRamp
+	p.mu.Unlock()
+	if !wantRamp {
+		finish(nil)
+		return
+	}
+	if mode == rampUndecided {
+		mode = p.decideMode()
+	}
+
+	switch mode {
+	case rampBackground:
 		// Leases may start now; the rest of the ramp runs behind them.
 		p.mu.Lock()
 		if len(p.live) > 0 {
 			p.ready = true
+			p.rebalanceLocked()
 			p.broadcastLocked()
 		}
 		p.mu.Unlock()
+		p.ramp(mode)
+	case rampEager:
+		// The prompting ramp runs once per pool, before the first file
+		// lease; a later fresh attempt keeps to its first session.
+		p.mu.Lock()
+		again := p.eagerDone
+		p.eagerDone = true
+		p.mu.Unlock()
+		if !again {
+			p.ramp(mode)
+		}
 	}
-	p.ramp(mode)
 	finish(nil)
 }
 
@@ -591,9 +827,10 @@ func (p *SessionPool) watch(s *poolSession) {
 	if len(p.live) == 0 {
 		// The next Acquire starts a fresh attempt.
 		p.ready = false
-	} else if p.mode == rampBackground && !p.rampDone && !p.dialing && !p.closed && p.ctx.Err() == nil {
+	} else if p.mode == rampBackground && p.wantRamp && !p.rampDone && !p.dialing && !p.closed && p.ctx.Err() == nil {
 		p.startDialerLocked(false)
 	}
+	p.rebalanceLocked()
 	p.broadcastLocked()
 }
 
@@ -606,45 +843,198 @@ func (p *SessionPool) removeLiveLocked(s *poolSession) {
 	}
 }
 
-// newLeaseLocked assigns up to want live sessions, least-used first.
+// newLeaseLocked registers a file lease wanting up to want sessions and
+// gives it its share of the idle sessions (see rebalanceLocked). It may
+// return with no session yet; Acquire then waits for one.
 func (p *SessionPool) newLeaseLocked(want int) *Lease {
-	cands := append([]*poolSession(nil), p.live...)
-	sort.SliceStable(cands, func(i, j int) bool { return cands[i].users < cands[j].users })
-	l := &Lease{p: p, want: want, notify: make(chan struct{}, 1)}
-	for _, s := range cands[:min(want, len(cands))] {
-		l.assigned = append(l.assigned, s)
-		s.users++
-	}
+	p.seq++
+	p.acquired++
+	l := &Lease{p: p, want: want, seq: p.seq, notify: make(chan struct{}, 1)}
 	p.leases[l] = struct{}{}
+	p.rebalanceLocked()
 	return l
 }
 
-// assignIdleLocked hands every unused live session to the lease that is
-// furthest below its wanted session count.
-func (p *SessionPool) assignIdleLocked() {
+// newFirstLeaseLocked returns an AcquireFirst lease on the least-used live
+// session. It never waits for an idle session and never receives more.
+func (p *SessionPool) newFirstLeaseLocked() *Lease {
+	p.seq++
+	l := &Lease{p: p, want: 1, seq: p.seq, utility: true, notify: make(chan struct{}, 1)}
+	p.leases[l] = struct{}{}
+	p.assignLocked(l, p.leastUsedLocked(l))
+	return l
+}
+
+// dropLeaseLocked unregisters a lease and hands its sessions on.
+func (p *SessionPool) dropLeaseLocked(l *Lease) {
+	if l.released {
+		return
+	}
+	l.released = true
+	delete(p.leases, l)
+	for _, s := range l.assigned {
+		s.users--
+	}
+	p.rebalanceLocked()
+}
+
+// assignLocked adds s to l and wakes l's Follow.
+func (p *SessionPool) assignLocked(l *Lease, s *poolSession) {
+	l.assigned = append(l.assigned, s)
+	s.users++
+	select {
+	case l.notify <- struct{}{}:
+	default:
+	}
+}
+
+// leastUsedLocked returns the live session not yet in l with the fewest
+// users (the lowest index among equals), or nil.
+func (p *SessionPool) leastUsedLocked(l *Lease) *poolSession {
+	var best *poolSession
+	for _, s := range p.live {
+		if l.has(s) {
+			continue
+		}
+		if best == nil || s.users < best.users {
+			best = s
+		}
+	}
+	return best
+}
+
+// canGrowLocked reports whether the background ramp may still bring up
+// another session for a lease that is waiting for one.
+func (p *SessionPool) canGrowLocked() bool {
+	return p.dialing && p.mode == rampBackground && !p.rampDone && !p.closed &&
+		p.ctx.Err() == nil && len(p.live) < p.size
+}
+
+// fileLeasesLocked returns the registered file leases, oldest first.
+func (p *SessionPool) fileLeasesLocked() []*Lease {
+	var out []*Lease
+	for l := range p.leases {
+		if !l.utility {
+			out = append(out, l)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].seq < out[j].seq })
+	return out
+}
+
+// sharesLocked computes each file lease's share of the pool: the pool's
+// capacity (its size while the background ramp can still grow it, else the
+// live sessions) water-filled over the leases and the leases ExpectLeases
+// still expects, each capped at its want. Leftover sessions go to the
+// oldest leases first.
+func (p *SessionPool) sharesLocked(files []*Lease) []int {
+	capacity := p.size
+	if !p.canGrowLocked() {
+		capacity = len(p.live)
+	}
+	wants := make([]int, 0, len(files))
+	maxWant := 1
+	for _, l := range files {
+		wants = append(wants, l.want)
+		maxWant = max(maxWant, l.want)
+	}
+	if p.planConcurrent > 0 {
+		missing := min(p.planConcurrent-len(files), p.planTotal-p.acquired)
+		for i := 0; i < missing; i++ {
+			wants = append(wants, maxWant)
+		}
+	}
+	return waterFill(wants, capacity)[:len(files)]
+}
+
+// waterFill splits capacity over wants one unit per round, in order, so
+// shares differ by at most one and none exceeds its want.
+func waterFill(wants []int, capacity int) []int {
+	shares := make([]int, len(wants))
+	for capacity > 0 {
+		gave := false
+		for i, w := range wants {
+			if capacity == 0 {
+				break
+			}
+			if shares[i] < w {
+				shares[i]++
+				capacity--
+				gave = true
+			}
+		}
+		if !gave {
+			break
+		}
+	}
+	return shares
+}
+
+// rebalanceLocked hands sessions to file leases. It runs on every change:
+// a session added or lost, a lease created or released, the ramp ending.
+//
+//  1. Each idle live session goes to the lease furthest below its share
+//     (a lease with no session first, then the largest deficit, then the
+//     fewest sessions, then the oldest). A lease with no session takes an
+//     idle session even beyond its share.
+//  2. When the pool cannot grow any more, a lease that still has no
+//     session shares the least-used live session. No other lease shares.
+func (p *SessionPool) rebalanceLocked() {
+	files := p.fileLeasesLocked()
+	if len(files) == 0 {
+		return
+	}
+	shares := p.sharesLocked(files)
+	changed := false
 	for _, s := range p.live {
 		if s.users > 0 {
 			continue
 		}
-		var best *Lease
-		for l := range p.leases {
-			if l.want-len(l.assigned) <= 0 || l.has(s) {
+		best, bestHave := -1, 0
+		for i, l := range files {
+			have := l.liveLocked()
+			if have >= l.want || (have > 0 && have >= shares[i]) {
 				continue
 			}
-			if best == nil || l.want-len(l.assigned) > best.want-len(best.assigned) {
-				best = l
+			if best < 0 || leaseBefore(have, shares[i]-have, bestHave, shares[best]-bestHave) {
+				best, bestHave = i, have
 			}
 		}
-		if best == nil {
-			return
+		if best < 0 {
+			break
 		}
-		best.assigned = append(best.assigned, s)
-		s.users++
-		select {
-		case best.notify <- struct{}{}:
-		default:
+		p.assignLocked(files[best], s)
+		changed = true
+	}
+	if !p.canGrowLocked() {
+		for _, l := range files {
+			if l.liveLocked() > 0 {
+				continue
+			}
+			s := p.leastUsedLocked(l)
+			if s == nil {
+				break
+			}
+			p.assignLocked(l, s)
+			changed = true
 		}
 	}
+	if changed {
+		p.broadcastLocked()
+	}
+}
+
+// leaseBefore orders candidates for an idle session: a lease with no
+// session first, then the larger deficit, then fewer sessions. Equal
+// candidates keep their (oldest-first) order.
+func leaseBefore(have, deficit, otherHave, otherDeficit int) bool {
+	if (have == 0) != (otherHave == 0) {
+		return have == 0
+	}
+	if deficit != otherDeficit {
+		return deficit > otherDeficit
+	}
+	return have < otherHave
 }
 
 // Close stops dialing (aborting and reaping a dial in flight), tears every
@@ -689,9 +1079,34 @@ func (p *SessionPool) Close() error {
 type Lease struct {
 	p        *SessionPool
 	want     int
-	assigned []*poolSession // guarded by p.mu
+	seq      int            // creation order
+	utility  bool           // an AcquireFirst lease: one session, never more
+	assigned []*poolSession // guarded by p.mu; only ever grows
 	notify   chan struct{}
 	released bool
+}
+
+// liveLocked counts the lease's sessions that are still usable.
+func (l *Lease) liveLocked() int {
+	n := 0
+	for _, s := range l.assigned {
+		if !s.dead {
+			n++
+		}
+	}
+	return n
+}
+
+// sessionIndexes returns the pool-wide indexes of the lease's sessions, in
+// assignment order (for tests and diagnostics).
+func (l *Lease) sessionIndexes() []int {
+	l.p.mu.Lock()
+	defer l.p.mu.Unlock()
+	out := make([]int, 0, len(l.assigned))
+	for _, s := range l.assigned {
+		out = append(out, s.index)
+	}
+	return out
 }
 
 func (l *Lease) has(s *poolSession) bool {
@@ -761,21 +1176,13 @@ func (l *Lease) Follow(fn func(session int, c *sftp.Client)) (stop func()) {
 	}
 }
 
-// Release returns the lease's sessions to the pool. Idle sessions are
-// handed to other leases that want more.
+// Release returns the lease's sessions to the pool. Sessions it leaves
+// idle go straight to active leases below their share (see SessionPool).
 func (l *Lease) Release() {
 	p := l.p
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if l.released {
-		return
-	}
-	l.released = true
-	delete(p.leases, l)
-	for _, s := range l.assigned {
-		s.users--
-	}
-	p.assignIdleLocked()
+	p.dropLeaseLocked(l)
 }
 
 // withLease runs fn on a lease: from opts.Pool when the caller shares a

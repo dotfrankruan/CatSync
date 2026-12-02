@@ -73,6 +73,9 @@ type TransferOptions struct {
 
 	// started is when the transfer began, for first-write timing events.
 	started time.Time
+	// observeUsed, when set (tests only), receives the pool-wide indexes of
+	// the sessions whose handles carried data, once the copy has ended.
+	observeUsed func(sessions []int)
 }
 
 // RemoteIdentity is the immutable source identity used to prevent a fresh
@@ -383,6 +386,9 @@ func copyAndPublish(ctx context.Context, sourceAbs string, size uint64, mtime ti
 	})
 	src.Close()
 	stopJoin()
+	if opts.observeUsed != nil {
+		opts.observeUsed(pool.UsedSessions())
+	}
 	if copyErr != nil {
 		pool.CloseAll()
 		return copyErr

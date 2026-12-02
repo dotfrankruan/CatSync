@@ -41,11 +41,14 @@ const (
 	// The knobs below count only SFTP subsystem invocations (never remote
 	// commands), in the record directory's "sftp-count" file. A pool dials
 	// sequentially, so the counter is race-free.
-	envFailFrom    = "CATSYNC_TEST_SFTP_FAILFROM"     // the Nth and later sftp sessions exit 42
-	envGateFrom    = "CATSYNC_TEST_SFTP_GATE_FROM"    // the Nth and later sftp sessions wait for envGate
-	envGate        = "CATSYNC_TEST_SFTP_GATE"         // path whose existence opens the gate
-	envRejectBatch = "CATSYNC_TEST_SFTP_REJECT_BATCH" // BatchMode dials fail like a password-only login
-	envDieAfter    = "CATSYNC_TEST_SFTP_DIE_AFTER"    // real server dies after N client bytes
+	envFailFrom    = "CATSYNC_TEST_SFTP_FAILFROM"      // the Nth and later sftp sessions exit 42
+	envGateFrom    = "CATSYNC_TEST_SFTP_GATE_FROM"     // the Nth and later sftp sessions wait for envGate
+	envGate        = "CATSYNC_TEST_SFTP_GATE"          // path whose existence opens the gate
+	envRejectBatch = "CATSYNC_TEST_SFTP_REJECT_BATCH"  // BatchMode dials fail like a password-only login
+	envDieAfter    = "CATSYNC_TEST_SFTP_DIE_AFTER"     // real server dies after N client bytes
+	envDialDelayMS = "CATSYNC_TEST_SFTP_DIAL_DELAY_MS" // every sftp session waits this long before serving (login cost)
+	envRateBps     = "CATSYNC_TEST_SFTP_RATE_BPS"      // real server: client->server bytes per second per session
+	envHangBatch   = "CATSYNC_TEST_SFTP_HANG_BATCH"    // BatchMode dials never finish (a key waiting for a touch)
 )
 
 // sftpServerBin is the real OpenSSH sftp-server used by the fake-ssh helper
@@ -286,6 +289,17 @@ func runFakeSSH() int {
 	if code, ok := sftpCountKnobs(); ok {
 		return code
 	}
+	if os.Getenv(envHangBatch) != "" && strings.Contains(strings.Join(os.Args[1:], " "), "BatchMode=yes") {
+		// Like OpenSSH under BatchMode with a key that needs a touch:
+		// silent, until someone touches it (never) or the dial is killed.
+		select {}
+	}
+	if ms := envInt(envDialDelayMS); ms > 0 {
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+	}
+	if rate := envInt(envRateBps); rate > 0 && os.Getenv(envRealServer) != "" && realServerAvailable() {
+		return serveThrottled(int64(rate))
+	}
 	if limit := envInt(envDieAfter); limit > 0 && os.Getenv(envRealServer) != "" && realServerAvailable() {
 		cmd := exec.Command(sftpServerBin())
 		cmd.Stdout = os.Stdout
@@ -325,6 +339,44 @@ func runFakeSSH() int {
 	}
 	srv := sftp.NewRequestServer(stdioConn{os.Stdin, os.Stdout}, sftp.InMemHandler())
 	_ = srv.Serve()
+	return 0
+}
+
+// serveThrottled runs the real server behind a client->server copy limited
+// to rate bytes per second: one slow network path per session.
+func serveThrottled(rate int64) int {
+	cmd := exec.Command(sftpServerBin())
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return 2
+	}
+	if err := cmd.Start(); err != nil {
+		return 2
+	}
+	start := time.Now()
+	var sent int64
+	buf := make([]byte, 16<<10)
+	for {
+		n, rerr := os.Stdin.Read(buf)
+		if n > 0 {
+			if _, werr := stdin.Write(buf[:n]); werr != nil {
+				break
+			}
+			sent += int64(n)
+			if ahead := time.Duration(sent*int64(time.Second)/rate) - time.Since(start); ahead > 0 {
+				time.Sleep(ahead)
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	_ = stdin.Close()
+	if err := cmd.Wait(); err != nil {
+		return 2
+	}
 	return 0
 }
 

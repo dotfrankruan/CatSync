@@ -179,6 +179,9 @@ func copyAndPublishDownload(ctx context.Context, remoteSource string, mode os.Fi
 		},
 	})
 	stopJoin()
+	if opts.observeUsed != nil {
+		opts.observeUsed(readers.UsedSessions())
+	}
 	readerCloseErr := readers.CloseAll()
 	if copyErr != nil {
 		_ = local.Close()
