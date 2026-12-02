@@ -156,6 +156,33 @@ func TestProgressDefaultsAndValidation(t *testing.T) {
 	}
 }
 
+func TestSSHMuxDefaultAndValidation(t *testing.T) {
+	if got := defaultOptions().SSHMux; got != "auto" {
+		t.Fatalf("default ssh-mux = %q, want auto", got)
+	}
+	for _, mode := range []string{"auto", "off"} {
+		opts := defaultOptions()
+		opts.SSHMux = mode
+		if err := opts.Validate(); err != nil {
+			t.Errorf("ssh-mux %q rejected: %v", mode, err)
+		}
+	}
+	// resume takes the flag and validates it before touching any state.
+	code, _, stderr := run(t, "resume", "--state-dir", t.TempDir(), "--ssh-mux", "on")
+	if code != ExitUsage || !strings.Contains(stderr, "--ssh-mux") {
+		t.Errorf("resume --ssh-mux on = exit %d, stderr %q; want a usage error", code, stderr)
+	}
+	// status does not take it: the setting is never recorded in run state.
+	if code, _, _ := run(t, "status", "--state-dir", t.TempDir(), "--ssh-mux", "off"); code != ExitUsage {
+		t.Errorf("status --ssh-mux exit = %d, want %d", code, ExitUsage)
+	}
+	var out, errb bytes.Buffer
+	Run([]string{"copy", "-h"}, &out, &errb, "test")
+	if help := errb.String(); !strings.Contains(help, "-ssh-mux") || !strings.Contains(help, "ControlMaster") {
+		t.Errorf("copy --help does not document --ssh-mux:\n%s", help)
+	}
+}
+
 func TestStateCommandsRejectExtraOperands(t *testing.T) {
 	for _, name := range []string{"resume", "status"} {
 		code, _, _ := run(t, name, "one", "two")
@@ -249,6 +276,7 @@ func TestSharedOptionValidation(t *testing.T) {
 		{"streams above the sanity cap", []string{"--streams", "65"}, "--streams"},
 		{"bad threshold", []string{"--large-threshold", "ten"}, "invalid value"},
 		{"empty state dir", []string{"--state-dir", ""}, "--state-dir"},
+		{"bad ssh-mux", []string{"--ssh-mux", "yes"}, "--ssh-mux"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -281,6 +309,7 @@ func TestSharedOptionsAccepted(t *testing.T) {
 		"--jobs", "8",
 		"--streams", "2",
 		"--large-threshold", "512MiB",
+		"--ssh-mux", "off",
 		src, "host:/data",
 	}
 	code, _, stderr := run(t, args...)

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -416,6 +417,45 @@ func TestCLIIPv6CommandShapes(t *testing.T) {
 			t.Errorf("SFTP argv carries the remote path: %v", sftpArgv)
 		}
 	}
+	// --ssh-mux auto (the default) composes with -6 and -p: one master
+	// first, -O exit last, auxiliary commands through the master, SFTP
+	// data sessions explicitly opted out.
+	master := ssh[0].Args
+	var sock string
+	for _, a := range master {
+		if p, ok := strings.CutPrefix(a, "ControlPath="); ok {
+			sock = p
+		}
+	}
+	wantMaster := []string{"-6", "-p", "2222", "-o", "ControlMaster=yes", "-o", "ControlPath=" + sock,
+		"-o", "ControlPersist=600", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-N", "-f", "user@2001:db8::1"}
+	if sock == "" || !reflect.DeepEqual(master, wantMaster) {
+		t.Fatalf("first ssh argv = %v, want the master start %v", master, wantMaster)
+	}
+	if !strings.HasPrefix(sock, "/tmp/catsync-") || len(sock) > 86 {
+		t.Errorf("control socket %q is not a short /tmp path", sock)
+	}
+	if _, err := os.Lstat(filepath.Dir(sock)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("control directory %s survived the run: %v", filepath.Dir(sock), err)
+	}
+	wantExit := []string{"-6", "-p", "2222", "-o", "ControlPath=" + sock, "-O", "exit", "user@2001:db8::1"}
+	if got := ssh[len(ssh)-1].Args; !reflect.DeepEqual(got, wantExit) {
+		t.Errorf("last ssh argv = %v, want %v", got, wantExit)
+	}
+	wantSFTP := []string{"-6", "-p", "2222", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-T", "-s", "user@2001:db8::1", "sftp"}
+	wantAux := []string{"-6", "-p", "2222", "-o", "ControlMaster=no", "-o", "ControlPath=" + sock}
+	for _, inv := range ssh[1 : len(ssh)-1] {
+		joined := strings.Join(inv.Args, "\x00")
+		if strings.Contains(joined, "\x00-s\x00") {
+			if !reflect.DeepEqual(inv.Args, wantSFTP) {
+				t.Errorf("SFTP argv = %v, want %v", inv.Args, wantSFTP)
+			}
+			continue
+		}
+		if len(inv.Args) <= len(wantAux) || !reflect.DeepEqual(inv.Args[:len(wantAux)], wantAux) {
+			t.Errorf("auxiliary argv = %v, want prefix %v", inv.Args, wantAux)
+		}
+	}
 	got, err := os.ReadFile(filepath.Join(h.remoteDir, "big.bin"))
 	if err != nil {
 		t.Fatalf("published final missing: %v", err)
@@ -481,12 +521,84 @@ func TestCLIResumeAfterInterrupt(t *testing.T) {
 		foundTransport := false
 		for i, arg := range inv.Args {
 			if arg == "-e" && i+1 < len(inv.Args) {
-				foundTransport = strings.HasSuffix(inv.Args[i+1], " -p 2222")
+				// The persisted port, then the default --ssh-mux auto
+				// opt-out every rsync data stream carries.
+				foundTransport = inv.Args[i+1] == h.progs["ssh"]+" -p 2222 -o ControlMaster=no -o ControlPath=none"
 			}
 		}
 		if !foundTransport {
 			t.Errorf("rsync invocation lost persisted custom port: %v", inv.Args)
 		}
+	}
+}
+
+// TestCLISSHMuxOff: --ssh-mux off adds no multiplexing option to any ssh or
+// rsync invocation, so ssh_config alone decides, and resume accepts the flag.
+func TestCLISSHMuxOff(t *testing.T) {
+	h := newCLIHarness(t)
+	h.writeSrc("small.txt", 10)
+	post := h.writeManifest("post", h.record("small.txt"))
+	h.scriptFreshDestSSH(post)
+	h.writeScript("rsync", "nth=1\nexit=23\n---\nexit=0\n")
+
+	code, _, _ := run(t, "copy", "--state-dir", h.stateDir, "--backend", "rsync", "--ssh-mux", "off", h.src, "user@host:/data")
+	if code != ExitError {
+		t.Fatalf("copy exit = %d, want %d (scripted rsync failure)", code, ExitError)
+	}
+	h.resetScriptCounters("ssh")
+	code, _, stderr := run(t, "resume", "--state-dir", h.stateDir, "--ssh-mux", "off")
+	if code != ExitOK {
+		t.Fatalf("resume exit = %d, stderr:\n%s", code, stderr)
+	}
+	for _, inv := range h.allInvocations() {
+		for _, a := range inv.Args {
+			if strings.Contains(a, "Control") {
+				t.Errorf("%s argv carries a multiplexing option with --ssh-mux off: %v", inv.Tool, inv.Args)
+			}
+		}
+	}
+	for _, inv := range h.invocations("rsync") {
+		for i, a := range inv.Args {
+			if a == "-e" && inv.Args[i+1] != h.progs["ssh"] {
+				t.Errorf("rsync -e = %q, want %q", inv.Args[i+1], h.progs["ssh"])
+			}
+		}
+	}
+}
+
+// TestCLISSHMuxResumeDefaultsToAuto: --ssh-mux is not recorded in the run,
+// so a resume without the flag uses the default (auto) even when the
+// original run was started with off.
+func TestCLISSHMuxResumeDefaultsToAuto(t *testing.T) {
+	h := newCLIHarness(t)
+	h.writeSrc("small.txt", 10)
+	post := h.writeManifest("post", h.record("small.txt"))
+	h.scriptFreshDestSSH(post)
+	h.writeScript("rsync", "nth=1\nexit=23\n---\nexit=0\n")
+	if code, _, _ := run(t, "copy", "--state-dir", h.stateDir, "--backend", "rsync", "--ssh-mux", "off", h.src, "user@host:/data"); code != ExitError {
+		t.Fatalf("copy exit = %d, want %d", code, ExitError)
+	}
+	h.resetScriptCounters("ssh")
+	if code, _, stderr := run(t, "resume", "--state-dir", h.stateDir); code != ExitOK {
+		t.Fatalf("resume exit = %d, stderr:\n%s", code, stderr)
+	}
+	rs := h.invocations("rsync")
+	last := rs[len(rs)-1]
+	for i, a := range last.Args {
+		if a == "-e" {
+			if want := h.progs["ssh"] + " -o ControlMaster=no -o ControlPath=none"; last.Args[i+1] != want {
+				t.Errorf("resumed rsync -e = %q, want %q", last.Args[i+1], want)
+			}
+		}
+	}
+	masters := 0
+	for _, inv := range h.invocations("ssh") {
+		if strings.Contains(strings.Join(inv.Args, " "), "ControlMaster=yes") {
+			masters++
+		}
+	}
+	if masters != 1 {
+		t.Errorf("master starts = %d, want 1 (resume only)", masters)
 	}
 }
 
@@ -682,7 +794,9 @@ func TestCLISSHOverrideReachesRsyncTransport(t *testing.T) {
 	if len(rs) != 1 {
 		t.Fatalf("rsync invocations = %d, want 1", len(rs))
 	}
-	wantTransport := h.progs["ssh"] + " -p 2222"
+	// The override, the port, and the --ssh-mux auto opt-out: rsync's data
+	// stream never shares a multiplexed connection.
+	wantTransport := h.progs["ssh"] + " -p 2222 -o ControlMaster=no -o ControlPath=none"
 	found := false
 	for i, a := range rs[0].Args {
 		if a == "-e" {

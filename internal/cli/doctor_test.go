@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dotfrankruan/CatSync/internal/sshmux"
 )
 
 // fakeTool installs an executable shell script named name into dir.
@@ -71,6 +73,9 @@ func TestDoctorAllToolsPresent(t *testing.T) {
 	}
 	if strings.Contains(stdout, "missing") {
 		t.Errorf("no tool should be reported missing:\n%s", stdout)
+	}
+	if sshmux.Supported() && !strings.Contains(stdout, "ssh-mux auto") {
+		t.Errorf("stdout does not report ssh multiplexing:\n%s", stdout)
 	}
 	for _, bad := range []string{"fpsync", "fpart", "mscp", "SHOULD-NOT-BE-PROBED"} {
 		if strings.Contains(stdout, bad) {
@@ -248,5 +253,20 @@ func TestDoctorWarnsAboutNonGNURsync(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "GNU rsync") {
 		t.Errorf("doctor should warn about non-GNU rsync:\n%s", stdout.String())
+	}
+}
+
+func TestSSHMuxReport(t *testing.T) {
+	if !sshmux.Supported() {
+		if got := sshMuxReport("OpenSSH_9.7p1"); !strings.Contains(got, "not supported") {
+			t.Errorf("report on an unsupported platform = %q", got)
+		}
+		return
+	}
+	if got := sshMuxReport("OpenSSH_9.7p1, LibreSSL 3.3.6"); !strings.Contains(got, "ssh-mux auto") || !strings.Contains(got, "--ssh-mux off") {
+		t.Errorf("OpenSSH report = %q", got)
+	}
+	if got := sshMuxReport("Dropbear v2022.83"); !strings.Contains(got, "ssh-mux unknown") {
+		t.Errorf("non-OpenSSH report = %q", got)
 	}
 }

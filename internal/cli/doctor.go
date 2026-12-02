@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/dotfrankruan/CatSync/internal/sshmux"
 )
 
 // defaultProbeTimeout bounds each external version probe so doctor stays
@@ -101,9 +103,13 @@ func probeTool(spec toolSpec, timeout time.Duration) toolReport {
 // a nonzero exit code only when a required tool (rsync or ssh) is missing.
 func runDoctor(stdout, stderr io.Writer, opts Options, timeout time.Duration) int {
 	var missing []string
+	sshVersion := ""
 	for _, spec := range doctorTools {
 		rep := probeTool(spec, timeout)
 		printToolReport(stdout, rep, opts)
+		if spec.name == "ssh" {
+			sshVersion = rep.output
+		}
 		if rep.spec.required && !rep.found {
 			missing = append(missing, rep.spec.name)
 		}
@@ -125,6 +131,7 @@ func runDoctor(stdout, stderr io.Writer, opts Options, timeout time.Duration) in
 		return ExitError
 	}
 	if !opts.Quiet {
+		fmt.Fprintln(stdout, sshMuxReport(sshVersion))
 		fmt.Fprintln(stdout, "doctor: all required tools are available")
 	}
 	if opts.Verbose && !opts.Quiet {
@@ -134,6 +141,20 @@ func runDoctor(stdout, stderr io.Writer, opts Options, timeout time.Duration) in
 		fmt.Fprintln(stdout, "                  experimental QUIC data transport: --daemon-transport quic (UDP, direct bootstrap only)")
 	}
 	return ExitOK
+}
+
+// sshMuxReport describes connection multiplexing from the platform and the
+// ssh -V output already collected, without connecting anywhere.
+func sshMuxReport(sshVersion string) string {
+	const label = "ssh-mux "
+	switch {
+	case !sshmux.Supported():
+		return label + "off      not supported on this platform; every ssh command opens its own connection"
+	case strings.Contains(sshVersion, "OpenSSH"):
+		return label + "auto     short remote commands share one private ControlMaster connection per run; data streams opt out (--ssh-mux off disables)"
+	default:
+		return label + "unknown  ssh does not report OpenSSH; if its master cannot start, catsync warns and connects directly per command"
+	}
 }
 
 // gnuRsyncAvailable reports whether prog accepts the GNU-only options the

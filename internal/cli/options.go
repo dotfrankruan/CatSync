@@ -10,6 +10,7 @@ import (
 
 	"github.com/dotfrankruan/CatSync/internal/bytesize"
 	"github.com/dotfrankruan/CatSync/internal/executor"
+	"github.com/dotfrankruan/CatSync/internal/sshmux"
 )
 
 // Options carries the configuration shared by the transfer commands. Later
@@ -35,6 +36,10 @@ type Options struct {
 	IPv6 bool
 	// Port selects an explicit SSH server port. Zero uses ssh_config.
 	Port int
+	// SSHMux selects OpenSSH connection multiplexing: auto (one private
+	// master shared by the short auxiliary ssh commands; data streams opt
+	// out) or off (no multiplexing options; ssh_config decides).
+	SSHMux string
 	// StateDir holds run state used by resume and status.
 	StateDir string
 	// Verify selects the completion verification mode: auto, none, size,
@@ -85,6 +90,7 @@ func defaultOptions() Options {
 		Streams:         4,
 		LargeThreshold:  bytesize.Size(512 * bytesize.MiB),
 		OnAuthFailure:   "fail",
+		SSHMux:          sshmux.ModeAuto,
 		DaemonPort:      43411,
 		DaemonTransport: "tcp",
 		DaemonBootstrap: "direct",
@@ -118,6 +124,7 @@ func (o *Options) bindSharedFlags(fs *flag.FlagSet) {
 	fs.StringVar(&o.Progress, "progress", o.Progress, "progress display: auto, always, or never")
 	fs.BoolVar(&o.IPv6, "ipv6", o.IPv6, "restrict backend tools to IPv6")
 	fs.IntVar(&o.Port, "port", o.Port, "SSH server port (1-65535; default uses ssh_config)")
+	o.bindSSHMuxFlag(fs)
 	fs.StringVar(&o.StateDir, "state-dir", o.StateDir, "directory holding catsync run state")
 	fs.StringVar(&o.Verify, "verify", o.Verify, "completion verification: auto, none, size, or sha256")
 	fs.IntVar(&o.Jobs, "jobs", o.Jobs, "maximum parallel transfer jobs")
@@ -126,6 +133,25 @@ func (o *Options) bindSharedFlags(fs *flag.FlagSet) {
 	fs.StringVar(&o.OnAuthFailure, "on-auth-failure", o.OnAuthFailure,
 		"behavior when ssh authentication is rejected: fail (run stays resumable) or retry (ask to renew credentials, then retry the stage)")
 	o.bindDaemonFlags(fs)
+}
+
+// sshMuxUsage is the --ssh-mux help text.
+const sshMuxUsage = "ssh connection sharing: auto (Unix: short remote commands such as manifest, mkdir, and metadata reuse one " +
+	"private authenticated master connection per run, and parallel data streams explicitly opt out of any ControlMaster, " +
+	"including one set in ssh_config) or off (catsync adds no ControlMaster/ControlPath options; ssh_config decides). " +
+	"Windows never multiplexes"
+
+// bindSSHMuxFlag registers --ssh-mux, shared by new runs and resume.
+func (o *Options) bindSSHMuxFlag(fs *flag.FlagSet) {
+	fs.StringVar(&o.SSHMux, "ssh-mux", o.SSHMux, sshMuxUsage)
+}
+
+// validateSSHMux checks the --ssh-mux value.
+func (o *Options) validateSSHMux() error {
+	if !sshmux.ValidMode(o.SSHMux) {
+		return fmt.Errorf("--ssh-mux %q is not valid: want auto or off", o.SSHMux)
+	}
+	return nil
 }
 
 // bindDaemonFlags registers the daemon-transport options shared by new runs
@@ -255,6 +281,9 @@ func (o *Options) Validate() error {
 	}
 	if o.Port < 0 || o.Port > 65535 {
 		return fmt.Errorf("--port must be between 1 and 65535, got %d", o.Port)
+	}
+	if err := o.validateSSHMux(); err != nil {
+		return err
 	}
 	if err := o.validateDaemonFlags(); err != nil {
 		return err
