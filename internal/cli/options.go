@@ -137,9 +137,9 @@ func (o *Options) bindSharedFlags(fs *flag.FlagSet) {
 
 // sshMuxUsage is the --ssh-mux help text.
 const sshMuxUsage = "ssh connection sharing: auto (Unix: short remote commands such as manifest, mkdir, and metadata reuse one " +
-	"private authenticated master connection per run, and parallel data streams explicitly opt out of any ControlMaster, " +
-	"including one set in ssh_config) or off (catsync adds no ControlMaster/ControlPath options; ssh_config decides). " +
-	"Windows never multiplexes"
+	"private authenticated master connection per run, and parallel data streams opt out of multiplexing; when ssh_config already " +
+	"sets a ControlPath for the host, catsync uses yours as configured instead) or off (catsync adds no ControlMaster/ControlPath " +
+	"options; ssh_config decides). Windows never multiplexes"
 
 // bindSSHMuxFlag registers --ssh-mux, shared by new runs and resume.
 func (o *Options) bindSSHMuxFlag(fs *flag.FlagSet) {

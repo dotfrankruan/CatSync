@@ -151,9 +151,10 @@ func sshMuxReport(sshVersion string) string {
 	case !sshmux.Supported():
 		return label + "off      not supported on this platform; every ssh command opens its own connection"
 	case strings.Contains(sshVersion, "OpenSSH"):
-		return label + "auto     short remote commands share one private ControlMaster connection per run; data streams opt out (--ssh-mux off disables)"
+		return label + "auto     short remote commands share one private ControlMaster connection per run and data streams opt out, " +
+			"unless ssh_config sets a ControlPath for the host (then yours is used as configured); --ssh-mux off disables"
 	default:
-		return label + "unknown  ssh does not report OpenSSH; if its master cannot start, catsync warns and connects directly per command"
+		return label + "unknown  ssh does not report OpenSSH; if ssh -G or the master fails, catsync warns and connects directly per command"
 	}
 }
 

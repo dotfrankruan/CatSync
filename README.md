@@ -158,6 +158,7 @@ SSH bootstrap
 - **Crash-aware state.** Run state is written atomically; checkpoints are validated before resume; advisory destination locks are released by the kernel after a crash.
 - **Verification is a gate.** The default `auto` policy checks size first, then SHA-256 when the remote side has a hashing tool. Strict `--verify sha256` fails instead of falling back.
 - **No long-lived secrets.** Daemon identities, TLS session tickets, and their keys exist only in memory for one run. There is no persistent certificate, token, or session key, and a ticket from one run never resumes against another.
+- **Short-lived shared SSH connection.** On Unix, short remote commands share one private OpenSSH master per run. Like an `ssh-agent` socket, its socket lets processes of your own user (and root) use the authenticated connection while it exists: for the run, plus at most 60 seconds if CatSync is killed with SIGKILL. Other users cannot reach it. `--ssh-mux off` disables it; a `ControlPath` in your `ssh_config` is used as configured instead. See [SSH connection sharing](docs/usage.md#ssh-connection-sharing).
 
 ## 🔄 Resume an interrupted transfer
 

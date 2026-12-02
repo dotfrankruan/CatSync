@@ -170,52 +170,100 @@ its own TCP connect, key exchange, and authentication, and may prompt again for
 a password, passphrase, or hardware-key PIN.
 
 With `--ssh-mux auto` (the default on Linux and macOS), `copy`, `sync`, and
-`resume` start one private OpenSSH master before planning:
+`resume` first run `ssh [-6] [-p N] -G [user@]host`, which prints the effective
+`ssh_config` without connecting. Then, unless your configuration already shares
+connections for the host (see below), they start one private OpenSSH master
+before planning:
 
 ```text
 ssh [-6] [-p N] -o ControlMaster=yes -o ControlPath=/tmp/catsync-XXXX/m \
-    -o ControlPersist=600 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -N -f [user@]host
+    -o ControlPersist=60 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+    [-o ConnectTimeout=30] -N -f [user@]host
 ```
 
 - **One authentication, before progress output.** The master authenticates in
-  the foreground and runs no remote command; any prompt appears before the
+  the foreground and runs no remote command, so its prompts appear before the
   progress display starts.
 - **Short commands reuse it.** They run with
-  `-o ControlMaster=no -o ControlPath=/tmp/catsync-XXXX/m`. If the master has
-  exited or died, OpenSSH finds no listening socket and connects directly, the
-  same as without sharing. Short commands never become a master themselves.
+  `-o ControlMaster=no -o ControlPath=/tmp/catsync-XXXX/m` and never become a
+  master themselves. At most two use the master at the same time; the others
+  wait for a slot. Each one is a session on the master's single connection,
+  and sshd's `MaxSessions` (default 10, often 2 on hardened servers) limits
+  sessions per connection.
+- **When the master cannot serve a command, it connects directly.** This
+  happens if the master failed to start, exited, or died, or if the server
+  refuses a session. A direct connection authenticates on its own and **may
+  prompt during progress** (passwords, passphrases without an agent, hardware
+  keys, MFA). CatSync handles the cases like this:
+  - A refused session ("Session open refused by peer") lowers the limit of
+    concurrent shared commands by one. A refusal when that limit is already
+    one stops sharing for the rest of the run.
+  - A master that has gone away stops sharing for the rest of the run, with
+    one warning. Later commands connect directly right away instead of trying
+    the socket first.
+  - A shared command that fails before running remotely (ssh exit 255, no
+    output except mux messages) is run once more over a direct connection.
+    Every short command is safe to repeat: `touch -m -d @T` sets an absolute
+    time, `mkdir -p` is idempotent, and the rest only read.
+  - OpenSSH's own mux messages are removed from the command's stderr, so error
+    messages show the real cause.
 - **Data streams never use it.** SFTP sessions and rsync's `-e ssh` transport
   run with `-o ControlMaster=no -o ControlPath=none`. One multiplexed TCP
   connection would give every stream one congestion window and one set of SSH
   channel windows, which defeats `--streams` and `--jobs`.
-- **Private and temporary.** The socket lives in a fresh 0700 directory under
-  `/tmp` (short enough for the 104-byte Unix socket limit on macOS). At the end
-  of the run, on success, failure, or Ctrl-C, CatSync sends `ssh -O exit` and
-  removes the directory. If CatSync is killed with SIGKILL, the master exits by
-  itself after 10 idle minutes (`ControlPersist=600`).
-- **Failure is not fatal.** If the master cannot start (unreachable host,
-  rejected authentication, an `ssh` without multiplexing), CatSync prints one
-  warning and every short command connects directly.
+- **Bounded start.** `ConnectTimeout=30` is added to the master only, and only
+  when `ssh -G` reports no `ConnectTimeout` of yours. It bounds the TCP connect
+  and the SSH banner exchange, not authentication, so a password prompt is
+  never cut short.
+- **Failure is not fatal.** If `ssh -G` fails (not OpenSSH, or a broken
+  `ssh_config`), or the master cannot start (unreachable host, rejected
+  authentication), CatSync prints one warning and runs without sharing.
 
-**Interaction with your ssh_config.** Command-line `-o` options take precedence
-over `ssh_config`, so in `auto` mode CatSync's settings win for its own
-processes:
+**Lifetime.** The socket lives in a fresh 0700 directory under `/tmp` (short
+enough for the 104-byte Unix socket limit on macOS). At the end of the run, on
+success, failure, Ctrl-C, SIGTERM, or SIGHUP (a closed terminal or SSH session),
+CatSync sends `ssh -O exit` and removes the directory. A second signal during
+that cleanup runs `ssh -O exit` once more, bounded to 2 seconds, removes the
+directory, and then ends CatSync with that signal.
 
-- Short commands use CatSync's private master even if your configuration sets
-  its own `ControlMaster`/`ControlPath` for the host. This costs at most one
-  extra authentication per run, and the socket's lifetime stays bounded by the
-  run.
-- Data streams opt out even if your configuration enables `ControlMaster`.
-  Otherwise all parallel streams would silently share your master's single
-  connection. As a result, each stream authenticates separately, as it does
-  for users without multiplexing configured.
+OpenSSH's `ControlPersist` timer runs only while no client is connected. While
+the run lasts, CatSync connects to the socket every 20 seconds (locally; nothing
+crosses the network), which keeps the master up through long data stages
+without any short command. If CatSync is killed with SIGKILL, these probes stop
+and the master exits by itself at most 60 seconds later. The directory it leaves
+is removed by the next CatSync run that starts a master.
 
-If you rely on your own master, for example a bastion that requires MFA once
-per session, use `--ssh-mux off`. CatSync then adds no `ControlMaster` or
-`ControlPath` option anywhere, and your `ssh_config` decides everything, as in
-releases before this option. `catsync doctor` reports whether sharing is
-available. On Windows, whose OpenSSH has no `ControlMaster`, CatSync never adds
-these options.
+**Interaction with your ssh_config.**
+
+- If `ssh -G` shows a `ControlPath` for the host, you already share
+  connections, often because each authentication costs an MFA prompt, a
+  hardware-key touch, or a bastion hop. CatSync then keeps your setup exactly:
+  it starts no private master and adds no `ControlMaster`/`ControlPath` option
+  to any command, including data streams. It prints one notice before the
+  transfer. All parallel data streams then share your master's single TCP
+  connection, which limits throughput. For separate data connections, disable
+  `ControlMaster` for that host (for example with a separate `Host` alias).
+- Otherwise CatSync's command-line `-o` options apply to its own processes
+  only. `ssh -G` never connects, but it does run `Match exec` commands from
+  your configuration, as every `ssh` invocation does.
+
+`--ssh-mux off` adds no `ControlMaster` or `ControlPath` option anywhere and
+skips `ssh -G`; your `ssh_config` decides everything, as in releases before
+this option. `catsync doctor` reports whether sharing is available. On Windows,
+whose OpenSSH has no `ControlMaster`, CatSync never adds these options. A dry
+run (`sync --dry-run`) and `plan` never start a master.
+
+**Security of the shared socket.** While the master runs, any process running
+as your user, and root, can open sessions or port forwards through the
+authenticated connection without your key passphrase, hardware-key touch, or
+MFA. This is the same exposure as an `ssh-agent` socket, which a same-user
+process can use to authenticate as you for as long as the agent runs, and as
+any `ControlMaster` you configure yourself. Other users cannot reach the socket:
+its directory is a fresh 0700 directory that CatSync checks for owner, mode,
+and type. CatSync keeps the window short: the run itself, plus at most 60
+seconds after SIGKILL. The master also holds any `LocalForward` or
+`DynamicForward` from your `ssh_config` for the length of the run. If this
+matters for a host, use `--ssh-mux off`.
 
 The daemon transport (`--transport daemon`) starts no master: its short
 operations are RPCs on the authenticated data channel, and its single
@@ -418,3 +466,6 @@ Values are never printed. `CATSYNC_FPSYNC`, `CATSYNC_FPART`, and
 - `copy` never deletes; `sync` deletion is delayed until after successful
   transfer and checksum reconciliation.
 - CatSync never reads or prints credentials or private keys.
+- The SSH connection-sharing socket is reachable only by your user (and root)
+  and only while the run lasts, plus at most 60 seconds after SIGKILL; see
+  [SSH connection sharing](#ssh-connection-sharing).
