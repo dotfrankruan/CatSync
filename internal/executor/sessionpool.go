@@ -168,16 +168,3 @@ func (e *Executor) probeHardlinkWith(ctx context.Context, sp *stagePool) (bool, 
 	}
 	return ok, nil
 }
-
-// removeRemoteTempWith is removeRemoteTemp on a pool session.
-func (e *Executor) removeRemoteTempWith(ctx context.Context, sp *stagePool, tempPath string) {
-	if tempPath == "" {
-		return
-	}
-	err := sp.withClient(ctx, func(c *sftp.Client) error {
-		return c.Remove(tempPath)
-	})
-	if err != nil {
-		e.warnf("%s: remove remote temp %s: %v (the published file is unaffected; clean up manually or rerun)", sp.stage, tempPath, err)
-	}
-}

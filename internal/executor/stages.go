@@ -492,15 +492,7 @@ func quoteAll(paths []string, max int) []string {
 //  2. Only then is the checkpoint reference cleared (its own save) and the
 //     file removed (best-effort, harmless if orphaned).
 func (e *Executor) completeTask(t *state.Task) error {
-	e.runMu.Lock()
-	prevStatus, prevErr := t.Status, t.Error
-	t.Status = state.StatusCompleted
-	t.Error = ""
-	e.runMu.Unlock()
-	if err := e.saveRun(); err != nil {
-		e.runMu.Lock()
-		t.Status, t.Error = prevStatus, prevErr
-		e.runMu.Unlock()
+	if err := e.markCompleted(t); err != nil {
 		return err
 	}
 	return e.retireCheckpoint(t)
@@ -934,20 +926,12 @@ func (e *Executor) verifyStage(ctx context.Context) error {
 }
 
 func (e *Executor) completeVerifiedTask(ctx context.Context, t *state.Task) error {
-	// Native large tasks: remember the temp path from the checkpoint before
-	// completeTask retires it, then remove the temp only after completed is
-	// durable.
-	tempPath := ""
+	// Native tasks: the temp path comes from the checkpoint, which stays
+	// referenced until the temp is gone (see completeNativeTask).
 	if t.Backend == state.BackendMSCP || t.Backend == state.BackendSFTP {
-		tempPath = e.nativeTempPath(t)
+		return e.completeNativeTask(ctx, nil, t, e.nativeTempPath(t))
 	}
-	if err := e.completeTask(t); err != nil {
-		return err
-	}
-	if tempPath != "" {
-		e.removeNativeTemp(ctx, tempPath)
-	}
-	return nil
+	return e.completeTask(t)
 }
 
 // targetRemoteJoin joins the remote destination root with a slash-separated

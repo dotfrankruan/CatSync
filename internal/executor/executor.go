@@ -1894,13 +1894,15 @@ func (e *Executor) reconcileAlreadyPresent(ctx context.Context) {
 			e.runMu.Unlock()
 			return
 		}
-		// The published file is live and completion is durable: retire the
-		// remaining resume artifacts, best effort.
+		// The published file is live and completion is durable: remove the
+		// temp, then retire the checkpoint that names it (kept when the
+		// temp could not be removed, so the next resume retries).
 		if t.Backend == state.BackendMSCP || t.Backend == state.BackendSFTP {
-			if err := e.retireCheckpoint(t); err != nil {
-				e.warnf("resume reconciliation: retire checkpoint for %s: %v", t.Path, err)
+			if tempPath == "" || e.removePublishedTemp(ctx, nil, t, tempPath, false) {
+				if err := e.retireCheckpoint(t); err != nil {
+					e.warnf("resume reconciliation: retire checkpoint for %s: %v", t.Path, err)
+				}
 			}
-			e.removeNativeTemp(ctx, tempPath)
 		}
 		reconciled++
 	}
@@ -1935,39 +1937,56 @@ func (e *Executor) retireCompletedCheckpoints(ctx context.Context) error {
 	if len(refs) == 0 {
 		return nil
 	}
-	// Persist all cleared references first, then remove the files. For
-	// native large-file tasks the remote temp is also removed after the
-	// references are durable — the final is already published, so this is
-	// pure cleanup.
-	var tempPaths []string
-	e.runMu.Lock()
-	paths := make([]string, len(refs))
-	for i, t := range refs {
-		paths[i] = t.Checkpoint
+	// Remove each native task's temp first (its path is recorded only in
+	// the checkpoint; the final is already published, so this is pure
+	// cleanup), then persist the cleared references of the tasks that have
+	// nothing left to remove, then delete those checkpoint files. A task
+	// whose temp could not be removed keeps its reference, so a later
+	// resume retries; an interruption stops the pass and leaves every
+	// reference it has not cleared intact.
+	var done []*state.Task
+	var interrupted error
+	for _, t := range refs {
 		if t.Backend == state.BackendMSCP || t.Backend == state.BackendSFTP {
-			tempPaths = append(tempPaths, e.nativeTempPath(t))
+			if tp := e.nativeTempPath(t); tp != "" {
+				if err := ctx.Err(); err != nil {
+					interrupted = err
+					break
+				}
+				if !e.removePublishedTemp(ctx, nil, t, tp, false) {
+					continue
+				}
+			}
 		}
-		t.Checkpoint = ""
+		done = append(done, t)
 	}
-	e.runMu.Unlock()
-	if err := e.saveRun(); err != nil {
+	if len(done) > 0 {
 		e.runMu.Lock()
-		for i, t := range refs {
-			t.Checkpoint = paths[i]
+		paths := make([]string, len(done))
+		for i, t := range done {
+			paths[i] = t.Checkpoint
+			t.Checkpoint = ""
 		}
 		e.runMu.Unlock()
-		return fmt.Errorf("executor: clear completed checkpoint references: %w", err)
-	}
-	for _, cp := range paths {
-		if err := os.Remove(cp); err != nil && !errors.Is(err, os.ErrNotExist) {
-			e.warnf("remove leftover checkpoint %s: %v", cp, err)
+		if err := e.saveRun(); err != nil {
+			e.runMu.Lock()
+			for i, t := range done {
+				t.Checkpoint = paths[i]
+			}
+			e.runMu.Unlock()
+			return fmt.Errorf("executor: clear completed checkpoint references: %w", err)
+		}
+		for _, cp := range paths {
+			if err := os.Remove(cp); err != nil && !errors.Is(err, os.ErrNotExist) {
+				e.warnf("remove leftover checkpoint %s: %v", cp, err)
+			}
 		}
 	}
-	for _, tp := range tempPaths {
-		e.removeNativeTemp(ctx, tp)
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("executor: completed-checkpoint cleanup interrupted: %w", err)
-		}
+	if interrupted == nil {
+		interrupted = ctx.Err()
+	}
+	if interrupted != nil {
+		return fmt.Errorf("executor: completed-checkpoint cleanup interrupted: %w", interrupted)
 	}
 	return nil
 }

@@ -243,14 +243,7 @@ func (e *Executor) nativeSmallTask(ctx context.Context, t *state.Task, ckptDir s
 	}
 	completed = 1
 	if e.stageVerifyNone() {
-		if err := e.completeTask(t); err != nil {
-			return err
-		}
-		if upload {
-			e.removeRemoteTempWith(ctx, sp, result.TempPath)
-		} else {
-			e.removeLocalTemp(result.TempPath)
-		}
+		return e.completeNativeTask(ctx, sp, t, result.TempPath)
 	}
 	return nil
 }
@@ -269,7 +262,10 @@ func (e *Executor) nativeUpload(ctx context.Context, sourceAbs, sourceRel, remot
 		return nil, fmt.Errorf("native checkpoint is bound to source %q, not %q; refusing to resume", ck.Source, sourceRel)
 	}
 	result, err := multistream.Resume(ctx, sourceAbs, sourceRel, checkpoint, remoteFinal, opts)
-	if err != nil && len(ck.Completed) == 0 && isMissingTemp(err) {
+	if restartable(err, ck) {
+		if dErr := e.discardStaleTemp(ctx, opts.Pool, remoteFinal, ck.TempPath); dErr != nil {
+			return nil, fmt.Errorf("restart after unusable temp: remove stale temp: %w", dErr)
+		}
 		if rmErr := os.Remove(checkpoint); rmErr != nil {
 			return nil, fmt.Errorf("restart after missing temp: remove checkpoint: %w", rmErr)
 		}
@@ -291,7 +287,10 @@ func (e *Executor) nativeDownload(ctx context.Context, remoteSource, sourceRel, 
 		return nil, fmt.Errorf("native checkpoint is bound to source %q, not %q; refusing to resume", ck.Source, sourceRel)
 	}
 	result, err := multistream.ResumeDownload(ctx, remoteSource, sourceRel, checkpoint, localFinal, opts)
-	if err != nil && len(ck.Completed) == 0 && isMissingTemp(err) {
+	if restartable(err, ck) {
+		if dErr := e.discardStaleTemp(ctx, opts.Pool, localFinal, ck.TempPath); dErr != nil {
+			return nil, fmt.Errorf("restart after unusable temp: remove stale temp: %w", dErr)
+		}
 		if rmErr := os.Remove(checkpoint); rmErr != nil {
 			return nil, fmt.Errorf("restart after missing temp: remove checkpoint: %w", rmErr)
 		}

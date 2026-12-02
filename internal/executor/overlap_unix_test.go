@@ -548,10 +548,22 @@ func TestOverlapReroutedTasksAreTransferred(t *testing.T) {
 }
 
 // TestOverlapInterruptThenResumeIsByteExact: a run interrupted while the
-// native small-file and large-file stages copy at the same time resumes to a
-// byte-exact destination with no temporary objects left behind.
+// native small-file and large-file stages copy at the same time (and, in
+// the sequential variant, while native-small copies alone) resumes to a
+// byte-exact destination with no temporary object left behind: not by a
+// file that was published and recorded complete when the interrupt
+// cancelled its temp cleanup, and not by a file whose temp was being
+// created when the interrupt arrived.
 func TestOverlapInterruptThenResumeIsByteExact(t *testing.T) {
 	requireSFTPServer(t)
+	for _, sequential := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sequential=%v", sequential), func(t *testing.T) {
+			testInterruptThenResumeIsByteExact(t, sequential)
+		})
+	}
+}
+
+func testInterruptThenResumeIsByteExact(t *testing.T, sequential bool) {
 	h := newHarness(t)
 	var small []string
 	for i := 0; i < 40; i++ {
@@ -567,16 +579,31 @@ func TestOverlapInterruptThenResumeIsByteExact(t *testing.T) {
 	cfg.Jobs, cfg.Streams = 2, 2
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	started := make(chan struct{})
+	var startOnce sync.Once
 	var both sync.WaitGroup
 	both.Add(2)
 	log := &stageLog{on: func(stage, event string) {
-		if event == "start" && (stage == "native-small" || stage == "native-large") {
+		if event != "start" {
+			return
+		}
+		switch {
+		case sequential && stage == "native-small":
+			startOnce.Do(func() { close(started) })
+		case !sequential && (stage == "native-small" || stage == "native-large"):
 			both.Done()
 		}
 	}}
+	if !sequential {
+		go func() { both.Wait(); close(started) }()
+	}
 	go func() {
-		both.Wait()
-		// Interrupt once a small file is published, so both stages are
+		select {
+		case <-started:
+		case <-ctx.Done():
+			return
+		}
+		// Interrupt once a small file is published, so the stages are
 		// mid-copy.
 		deadline := time.Now().Add(30 * time.Second)
 		for time.Now().Before(deadline) && ctx.Err() == nil {
@@ -588,20 +615,18 @@ func TestOverlapInterruptThenResumeIsByteExact(t *testing.T) {
 		}
 		cancel()
 	}()
-	run, err := syncWith(ctx, cfg, withStageLog(log, false))
+	run, err := syncWith(ctx, cfg, withStageLog(log, sequential))
 	if err == nil {
 		t.Skipf("the run finished before the interruption (status %s); nothing to resume", run.Status)
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Sync error = %v, want an interruption", err)
 	}
-	if !log.at(t, "native-large", "start").Before(log.at(t, "native-small", "end")) {
+	if !sequential && !log.at(t, "native-large", "start").Before(log.at(t, "native-small", "end")) {
 		t.Fatal("the native stages did not overlap")
 	}
 	pending := 0
-	doneBefore := map[string]bool{}
 	for _, task := range run.Tasks {
-		doneBefore[filepath.Base(task.Path)] = task.Status == state.StatusCompleted
 		if task.Status == state.StatusRunning {
 			t.Errorf("task %s still running after the interruption", task.Path)
 		}
@@ -623,22 +648,11 @@ func TestOverlapInterruptThenResumeIsByteExact(t *testing.T) {
 	for _, rel := range append(small, "big.bin") {
 		h.requireSameFile(rel)
 	}
-	// A temp object may only be left by a file that was already published
-	// and recorded complete when the interruption cancelled its best-effort
-	// temp cleanup (the published final is unaffected). Every file that was
-	// unfinished at the interruption must leave nothing behind.
 	err = filepath.Walk(h.remoteDir, func(p string, fi os.FileInfo, err error) error {
-		if err != nil || !strings.HasPrefix(fi.Name(), ".catsync-tmp-") {
-			return err
+		if err == nil && strings.HasPrefix(fi.Name(), ".catsync-tmp-") {
+			t.Errorf("temporary object left behind (%d bytes): %s", fi.Size(), p)
 		}
-		name := strings.TrimPrefix(fi.Name(), ".catsync-tmp-")
-		if i := strings.LastIndexByte(name, '-'); i > 0 {
-			name = name[:i]
-		}
-		if !doneBefore[name] {
-			t.Errorf("temporary object left behind by a file resumed after the interruption: %s", p)
-		}
-		return nil
+		return err
 	})
 	if err != nil {
 		t.Fatal(err)

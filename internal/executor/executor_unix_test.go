@@ -1764,7 +1764,7 @@ func completedCheckpointExecutor(t *testing.T, h *harness, env []string) (*Execu
 	if err != nil {
 		t.Fatal(err)
 	}
-	tempPath := filepath.Join(h.remoteDir, ".catsync-tmp-cleanup")
+	tempPath := filepath.Join(h.remoteDir, ".catsync-tmp-big.bin-00112233445566778899aabb")
 	cp := filepath.Join(h.stateDir, "checkpoints", id, "cleanup.nativeckpt")
 	ckpt, err := multistream.NewCheckpoint("big.bin", 0, time.Unix(1, 0),
 		"u@h:"+filepath.Join(h.remoteDir, "big.bin"), tempPath, 16)
@@ -1840,7 +1840,8 @@ func TestRetireCompletedCheckpointsPreCancelled(t *testing.T) {
 // TestRetireCompletedCheckpointsMidCancellation proves the caller's context
 // reaches the interactive ssh session: cancellation unblocks its handshake,
 // kills and reaps the process, and returns promptly without changing the
-// already-durable completed status.
+// already-durable completed status, and keeps the checkpoint reference of
+// the task whose temp it could not remove.
 func TestRetireCompletedCheckpointsMidCancellation(t *testing.T) {
 	h := newHarness(t)
 	ready := filepath.Join(t.TempDir(), "ssh-ready")
@@ -1883,11 +1884,13 @@ func TestRetireCompletedCheckpointsMidCancellation(t *testing.T) {
 	if loaded.Tasks[0].Status != state.StatusCompleted {
 		t.Errorf("completed task changed to %s", loaded.Tasks[0].Status)
 	}
-	if loaded.Tasks[0].Checkpoint != "" {
-		t.Errorf("durably retired checkpoint reference = %q, want empty", loaded.Tasks[0].Checkpoint)
+	// The temp removal was interrupted: the checkpoint that names the temp
+	// stays referenced (and on disk), so the next resume retries it.
+	if loaded.Tasks[0].Checkpoint != cp {
+		t.Errorf("checkpoint reference = %q, want %q kept for the next resume", loaded.Tasks[0].Checkpoint, cp)
 	}
-	if _, err := os.Stat(cp); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("retired checkpoint file still exists: %v", err)
+	if _, err := os.Stat(cp); err != nil {
+		t.Errorf("checkpoint file of an unfinished cleanup is gone: %v", err)
 	}
 }
 
@@ -3159,9 +3162,10 @@ func TestNativeHardlinkUnsupportedForcedFails(t *testing.T) {
 	}
 }
 
-// TestRemoteTempCleanupFailureKeepsFinal: a failing remote temp removal is
-// a warning only — the published final stays intact and the run is already
-// complete.
+// TestRemoteTempCleanupFailureKeepsFinal: temp cleanup removes only
+// CatSync's own temp of the task. A path that is not (the final itself, a
+// foreign name) or an own name that is not a regular file is refused with
+// a warning, and the published final stays intact.
 func TestRemoteTempCleanupFailureKeepsFinal(t *testing.T) {
 	h, cfg := mscpOnlyHarness(t)
 	run, err := Sync(context.Background(), cfg)
@@ -3172,6 +3176,14 @@ func TestRemoteTempCleanupFailureKeepsFinal(t *testing.T) {
 	want, err := os.ReadFile(final)
 	if err != nil {
 		t.Fatalf("published final missing: %v", err)
+	}
+	foreign := filepath.Join(h.remoteDir, "other.txt")
+	if err := os.WriteFile(foreign, []byte("not ours"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ownDir := filepath.Join(h.remoteDir, ".catsync-tmp-big.bin-0123456789abcdef01234567")
+	if err := os.Mkdir(ownDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
 
 	var stderr bytes.Buffer
@@ -3185,11 +3197,18 @@ func TestRemoteTempCleanupFailureKeepsFinal(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.run = run
-	// A path that cannot be removed: the helper reports failure, the
-	// cleanup logs and returns, and the final is untouched.
-	e.removeRemoteTemp(context.Background(), filepath.Join(h.remoteDir, "no-such-dir", "no-such-temp"))
-	if !strings.Contains(stderr.String(), "remove remote temp") {
-		t.Errorf("stderr = %q, want a cleanup warning", stderr.String())
+	task := &run.Tasks[0]
+	for _, p := range []string{final, foreign, ownDir} {
+		stderr.Reset()
+		if !e.removePublishedTemp(context.Background(), nil, task, p, false) {
+			t.Errorf("removePublishedTemp(%s) asked for a retry of a path it must never remove", p)
+		}
+		if !strings.Contains(stderr.String(), "not removing") {
+			t.Errorf("removePublishedTemp(%s): stderr = %q, want a refusal warning", p, stderr.String())
+		}
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("%s was removed: %v", p, err)
+		}
 	}
 	got, err := os.ReadFile(final)
 	if err != nil {
@@ -4234,7 +4253,7 @@ func TestResumeReconcilesNativeFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The leftover temporary object from the interrupted transfer.
-	tempPath := filepath.Join(h.remoteDir, ".catsync-tmp-"+name+"-deadbeef")
+	tempPath := filepath.Join(h.remoteDir, ".catsync-tmp-"+name+"-deadbeefdeadbeefdeadbeef")
 	if err := os.WriteFile(tempPath, payload, 0o600); err != nil {
 		t.Fatal(err)
 	}
