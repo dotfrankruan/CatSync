@@ -37,6 +37,15 @@ func (m *Master) Usable() bool { return false }
 // Run executes spec unchanged.
 func (m *Master) Run(ctx context.Context, spec process.Spec) error { return process.Run(ctx, spec) }
 
+// RunGated executes spec unchanged inside direct (every command connects
+// directly on this platform); a nil direct runs it as is.
+func (m *Master) RunGated(ctx context.Context, spec process.Spec, direct func(ctx context.Context, run func() error) error) error {
+	if direct == nil {
+		return process.Run(ctx, spec)
+	}
+	return direct(ctx, func() error { return process.Run(ctx, spec) })
+}
+
 // Close is a no-op.
 func (m *Master) Close(ctx context.Context) error { return nil }
 

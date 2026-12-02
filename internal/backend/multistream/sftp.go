@@ -49,9 +49,12 @@ type SFTPConfig struct {
 	// run's multiplexing master. Nil adds nothing.
 	AuxSSHOptions []string
 	// RunAux runs those short controlled commands; nil selects
-	// process.Run. The executor sets it to its multiplexing master's Run,
-	// which caps concurrent mux sessions and retries a refused one over a
-	// direct connection. Every command run through it is idempotent.
+	// process.Run under Handshake. The executor sets it to its runAux,
+	// which goes through the multiplexing master (capping concurrent mux
+	// sessions and retrying a refused one over a direct connection) and
+	// applies the run-wide login limit itself, to direct logins only. So
+	// Handshake is not taken around RunAux: a command served by the master
+	// makes no login. Every command run through it is idempotent.
 	RunAux func(ctx context.Context, spec process.Spec) error
 	// Env lists environment additions for the ssh process (see
 	// process.Spec.Env); values are never printed or logged.
@@ -114,8 +117,9 @@ type SFTPConfig struct {
 	// after Admit for every dial; the per-file helper commands (touch,
 	// test -ef, the find identity check, and their Dial-transport
 	// replacements SetMtime, SameFile, RemoteIdentity) and WithClients
-	// hold it for their whole, short, run. It may be called from several
-	// goroutines at once.
+	// hold it for their whole, short, run, except helper commands run
+	// through RunAux, which limits their direct logins itself. It may be
+	// called from several goroutines at once.
 	Handshake func(ctx context.Context) (done func(), err error)
 }
 

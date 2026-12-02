@@ -398,8 +398,18 @@ var noPromptProbeTimeout = 15 * time.Second
 // probeNoPrompt runs the BatchMode no-op probe within noPromptProbeTimeout
 // and reports whether it failed because the deadline passed. Its stderr is
 // never shown: a failure only selects the sequential order.
+//
+// The probe must log in the way the overlapping data streams do, so it
+// carries their options (streamSSHOptions): with --ssh-mux auto the
+// explicit opt-out -o ControlMaster=no -o ControlPath=none. Through the
+// run's private master it would succeed without any login while every
+// SFTP session and rsync -e transport, which opt out, authenticates on its
+// own. With ssh_config's own ControlPath (effective mode off) the streams
+// add nothing and use the user's master, and so does the probe. The master
+// itself has already started in the foreground in ensureRemote, before
+// planning, so its prompts never compete with overlapping stages.
 func (e *Executor) probeNoPrompt(ctx context.Context) (timedOut bool, err error) {
-	argv, err := discovery.NoPromptProbeCommandProgPort(e.progs.ssh(), e.destTarget(), e.run.Config.IPv6, e.sshPort())
+	argv, err := discovery.NoPromptProbeCommandProgPort(e.progs.ssh(), e.destTarget(), e.run.Config.IPv6, e.sshPort(), e.streamSSHOptions()...)
 	if err != nil {
 		return false, err
 	}
@@ -707,6 +717,21 @@ func (g *loginGate) stats() (inFlight, peak int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.inFlight, g.peak
+}
+
+// gateRemoteOp runs fn, one remoteOps helper call (MkdirParents,
+// SourceManifest), under the run-wide login limit while stages overlap.
+// Over ssh the helper's ssh process runs through runAux, which takes a
+// slot only when it connects directly (a session on the live master is no
+// login), so fn runs as is: wrapping it here would count master sessions
+// and, with every slot held by such wrappers, deadlock their direct
+// fallbacks. Over the daemon transport the helper is a control RPC, gated
+// as one login as before.
+func (e *Executor) gateRemoteOp(ctx context.Context, fn func() error) error {
+	if e.effectiveTransport() == "ssh" {
+		return fn()
+	}
+	return e.gateLogin(ctx, fn)
 }
 
 // gateLogin runs fn, a short helper command (one login and one remote

@@ -89,18 +89,18 @@ func setRemoteMtime(ctx context.Context, cfg SFTPConfig, p string, mtime time.Ti
 	if err != nil {
 		return err
 	}
-	return cfg.gated(ctx, func() error {
-		return cfg.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stderr: cfg.Stderr})
-	})
+	return cfg.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stderr: cfg.Stderr})
 }
 
-// runAux runs one controlled command through cfg.RunAux, else process.Run.
-// touch -m -d @T sets an absolute time, so running it twice is harmless.
+// runAux runs one controlled command through cfg.RunAux, which applies the
+// login limit to direct logins itself, else process.Run as one login under
+// Handshake. touch -m -d @T sets an absolute time, so running it twice is
+// harmless.
 func (cfg SFTPConfig) runAux(ctx context.Context, spec process.Spec) error {
 	if cfg.RunAux != nil {
 		return cfg.RunAux(ctx, spec)
 	}
-	return process.Run(ctx, spec)
+	return cfg.gated(ctx, func() error { return process.Run(ctx, spec) })
 }
 
 // remoteSameFile runs `test a -ef b` over a controlled ssh command and
@@ -120,9 +120,7 @@ func remoteSameFile(ctx context.Context, cfg SFTPConfig, a, b string) (bool, err
 		return false, err
 	}
 	// test -ef is read-only.
-	err = cfg.gated(ctx, func() error {
-		return cfg.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stderr: cfg.Stderr})
-	})
+	err = cfg.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stderr: cfg.Stderr})
 	if err == nil {
 		return true, nil
 	}

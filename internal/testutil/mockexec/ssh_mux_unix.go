@@ -206,6 +206,7 @@ func muxClientSession(path string) (code int, fatal bool) {
 		return 0, false
 	}
 	holdUntilExit(conn)
+	servedByMaster = true
 	if ms, err := strconv.Atoi(os.Getenv(EnvMuxHoldMS)); err == nil && ms > 0 {
 		time.Sleep(time.Duration(ms) * time.Millisecond)
 	}
@@ -228,6 +229,12 @@ func holdUntilExit(conn net.Conn) {
 	}
 	_ = conn.Close()
 }
+
+// servedByMaster is set once this invocation's command runs as a session
+// on an emulated master. Such a command makes no login, so the ssh
+// emulation leaves it out of EnvSSHLoginLog. Each mock ssh invocation is
+// its own process, so a package variable is per invocation.
+var servedByMaster bool
 
 func connectErrText(err error) string {
 	if errors.Is(err, syscall.ECONNREFUSED) {

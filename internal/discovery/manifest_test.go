@@ -542,4 +542,14 @@ func TestNoPromptProbeCommand(t *testing.T) {
 	if _, err := NoPromptProbeCommandProgPort("ssh", target.Destination{Host: "h", Path: "rel"}, false, 0); err == nil {
 		t.Error("relative destination path accepted")
 	}
+	// With the data streams' multiplexing opt-out, the probe logs in the
+	// way they do.
+	argv, err = NoPromptProbeCommandProgPort("ssh", dest, false, 2222, "-o", "ControlMaster=no", "-o", "ControlPath=none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = []string{"ssh", "-o", "BatchMode=yes", "-p", "2222", "-o", "ControlMaster=no", "-o", "ControlPath=none", "u@h", NoPromptProbeCommand}
+	if fmt.Sprint(argv) != fmt.Sprint(want) {
+		t.Errorf("argv with options = %q, want %q", argv, want)
+	}
 }

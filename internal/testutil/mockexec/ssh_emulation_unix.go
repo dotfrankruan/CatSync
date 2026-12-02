@@ -103,8 +103,9 @@ const EnvSFTPDialDelayMS = "MOCKEXEC_SFTP_DIAL_DELAY_MS"
 // format) around every emulated login: an SFTP session from its start until
 // it answers the handshake (after EnvSFTPDialDelayMS), and a controlled
 // helper command (touch, test, mkdir, and the source scripts) for its whole
-// run, after EnvSSHHelperDelayMS. Tests merge it with rsync's track_log to
-// measure the logins a run has in progress at once.
+// run, after EnvSSHHelperDelayMS, unless it runs as a session on an
+// emulated multiplexing master, which is no login. Tests merge it with
+// rsync's track_log to measure the logins a run has in progress at once.
 const EnvSSHLoginLog = "MOCKEXEC_SSH_LOGIN_LOG"
 
 // EnvSSHHelperDelayMS makes every emulated helper command wait this many
@@ -185,7 +186,10 @@ optionsDone:
 		return 0, false
 	}
 	if !(len(cmd) == 1 && cmd[0] == "sftp") {
-		if login := os.Getenv(EnvSSHLoginLog); login != "" {
+		// A helper served as a session on the emulated master makes no
+		// login (a refused session that fell back to a direct connection
+		// does).
+		if login := os.Getenv(EnvSSHLoginLog); login != "" && !servedByMaster {
 			appendLine(login, "start")
 			defer appendLine(login, "end")
 		}

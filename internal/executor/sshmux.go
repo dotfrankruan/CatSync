@@ -148,8 +148,17 @@ func (e *Executor) auxSSHOptions(dest target.Destination) []string {
 // discovery (find), mkdir -p, the destination-root check (test, mkdir -p),
 // hash-tool detection and SHA-256 batches (read-only), touch -m -d @T
 // (absolute time), test -ef, and the find-based source identity.
+//
+// While stages overlap, a command that connects directly (no master, a
+// master given up, or the direct retry after a mux failure) is one login
+// and waits for a slot of the run-wide login limit (gateLogin); a command
+// that runs as a session on the live master makes no login and takes no
+// slot. Callers therefore never wrap runAux in gateLogin themselves (see
+// gateRemoteOp). BatchMode, which noPromptArgv and the multistream
+// helpers add during overlap, is part of spec.Args and so also reaches
+// the direct retry.
 func (e *Executor) runAux(ctx context.Context, spec process.Spec) error {
-	return e.mux.Run(ctx, spec)
+	return e.mux.RunGated(ctx, spec, e.gateLogin)
 }
 
 // streamSSHOptions returns the options every parallel data stream (SFTP

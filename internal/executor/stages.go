@@ -178,7 +178,7 @@ func (e *Executor) smallFileStage(ctx context.Context) error {
 				dirs = append(dirs, d)
 			}
 			sort.Strings(dirs)
-			if err := e.gateLogin(ctx, func() error { return e.remote.MkdirParents(ctx, dirs) }); err != nil {
+			if err := e.gateRemoteOp(ctx, func() error { return e.remote.MkdirParents(ctx, dirs) }); err != nil {
 				if ferr := e.failBatch(e.tasksAt(idxs), fmt.Sprintf("create remote parent directories: %v", err)); ferr != nil {
 					return ferr
 				}
@@ -788,7 +788,7 @@ func (e *Executor) remoteSourceOperand() target.Destination {
 // immutable plan.
 func (e *Executor) recheckRemoteSource(ctx context.Context, tasks []*state.Task, phase string) ([]*state.Task, error) {
 	var entries []discovery.Entry
-	err := e.gateLogin(ctx, func() error {
+	err := e.gateRemoteOp(ctx, func() error {
 		var err error
 		_, _, entries, err = e.remote.SourceManifest(ctx)
 		return err

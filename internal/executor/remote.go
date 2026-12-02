@@ -463,7 +463,7 @@ func (e *Executor) sshSFTPConfig() multistream.SFTPConfig {
 		},
 		StreamSSHOptions: e.streamSSHOptions(),
 		AuxSSHOptions:    e.auxSSHOptions(e.destTarget()),
-		RunAux:           e.mux.Run,
+		RunAux:           e.runAux,
 	}
 }
 
