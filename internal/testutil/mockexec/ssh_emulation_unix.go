@@ -87,6 +87,11 @@ const SFTPDataLog = "sftp-data"
 // (O_APPEND single-byte writes never interleave).
 const sftpFstatLog = "sftp-fstats"
 
+// EnvSFTPTrackLog appends "start <pid>"/"end <pid>" lines around every
+// served SFTP session to the named file, in the format of the script-mode
+// track_log key, so tests can measure concurrent rsync plus SFTP processes.
+const EnvSFTPTrackLog = "MOCKEXEC_SFTP_TRACK_LOG"
+
 // EnvSSHNative gates the ssh emulation: only with it set does the mock ssh
 // answer SFTP subsystem and controlled metadata commands against the local
 // filesystem. Without it the tool stays purely script-driven, so legacy
@@ -168,6 +173,10 @@ optionsDone:
 		}
 		if failNthSFTPSession() {
 			return 42, true
+		}
+		if log := os.Getenv(EnvSFTPTrackLog); log != "" {
+			appendLine(log, "start")
+			defer appendLine(log, "end")
 		}
 		if os.Getenv(EnvSFTPNoExt) != "" {
 			return serveInMemNoExt(), true
