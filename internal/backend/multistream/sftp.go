@@ -64,7 +64,7 @@ type SFTPConfig struct {
 	// connection counts.
 	OnSession func(delta int)
 	// Dial opens one data connection for a non-SSH transport (the daemon
-	// transport). When set, startSession uses it instead of an ssh process;
+	// transport). When set, startSessionQuiet uses it instead of an ssh process;
 	// cleanup releases transport resources exactly once.
 	Dial func(ctx context.Context) (io.ReadWriteCloser, func(), error)
 	// SetMtime replaces the remote `touch` used to set an exact nanosecond
@@ -350,16 +350,10 @@ func (c SFTPConfig) startDialSession(ctx context.Context) (*sftpSession, error) 
 	return &sftpSession{client: client, cleanup: release, closeRx: closeRx, onSession: c.OnSession}, nil
 }
 
-// startSession starts one ssh process and completes the SFTP handshake. On
-// any failure the process is torn down and no pipe leaks. The handshake
-// runs in a goroutine so cancellation and early process death can
-// interrupt it.
-func (c SFTPConfig) startSession(ctx context.Context, argv []string) (*sftpSession, error) {
-	return c.startSessionQuiet(ctx, argv, false)
-}
-
-// startSessionQuiet is startSession with optional stderr capture: when quiet
-// is set, ssh's stderr is only kept in the bounded diagnostic buffer (and
+// startSessionQuiet starts one ssh process (or a Dial connection) and
+// completes the SFTP handshake. On any failure the process is torn down and
+// no pipe leaks. The handshake runs in a goroutine so cancellation and
+// early process death can interrupt it. When quiet is set, ssh's stderr is only kept in the bounded diagnostic buffer (and
 // appended to a failure's error) instead of being forwarded to c.Stderr, so
 // a session dialed in the background never writes to the terminal while
 // progress output is being drawn.
