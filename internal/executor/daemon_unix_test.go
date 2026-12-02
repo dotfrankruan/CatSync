@@ -44,15 +44,18 @@ func (tr *inProcDaemonTransport) Start(ctx context.Context) (daemon.ControlSessi
 	done := make(chan struct{})
 	var code int
 	cfg := daemon.ServerConfig{
-		Listen:           "127.0.0.1:0",
-		Version:          "test",
-		SFTPPath:         tr.sftpPath,
-		RsyncPath:        tr.rsyncPath,
-		Transport:        tr.transport,
-		Limits:           tr.limits,
-		IdleTimeout:      5 * time.Second,
-		DrainTimeout:     10 * time.Second,
-		ControlTimeout:   5 * time.Second,
+		Listen:       "127.0.0.1:0",
+		Version:      "test",
+		SFTPPath:     tr.sftpPath,
+		RsyncPath:    tr.rsyncPath,
+		Transport:    tr.transport,
+		Limits:       tr.limits,
+		IdleTimeout:  5 * time.Second,
+		DrainTimeout: 10 * time.Second,
+		// The client pings every 5s by default (defaultHeartbeat); a
+		// 5s server timeout let one late ping on a loaded CI host end the
+		// session mid-transfer. 15s keeps a 3x margin, like production.
+		ControlTimeout:   15 * time.Second,
 		HandshakeTimeout: 5 * time.Second,
 		Stdin:            serverInR,
 		Stdout:           serverOutW,
@@ -362,6 +365,27 @@ func TestDaemonPlanClosesSession(t *testing.T) {
 	}
 }
 
+// interruptOnceRunning returns a syncWith hook that cancels the transfer
+// delay after the run is first persisted with a running task. Interrupting
+// on that event instead of a wall-clock deadline guarantees the run exists
+// and the transfer has started, however slow the CI host is.
+func interruptOnceRunning(cancel context.CancelFunc, delay time.Duration) func(*Executor) {
+	return func(e *Executor) {
+		save := e.saveFn
+		var once sync.Once
+		e.saveFn = func(r *state.Run) error {
+			err := save(r)
+			for i := range r.Tasks {
+				if r.Tasks[i].Status == state.StatusRunning {
+					once.Do(func() { time.AfterFunc(delay, cancel) })
+					break
+				}
+			}
+			return err
+		}
+	}
+}
+
 func TestDaemonResumeAfterInterrupt(t *testing.T) {
 	sftpPath := daemon.ResolveSFTPPath("")
 	if sftpPath == "" {
@@ -373,9 +397,9 @@ func TestDaemonResumeAfterInterrupt(t *testing.T) {
 	remote := t.TempDir()
 	writeDaemonFile(t, filepath.Join(local, "big.bin"), 64<<20, time.Unix(1_700_000_000, 0))
 	cfg := daemonTestConfig(t, target.LocalToRemote, local, remote, state.BackendMSCP, 1, 2)
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	run, err := Sync(ctx, cfg)
+	run, err := syncWith(ctx, cfg, interruptOnceRunning(cancel, 20*time.Millisecond))
 	if err == nil {
 		t.Skip("transfer finished before the interrupt; nothing to resume")
 	}
@@ -854,17 +878,25 @@ func TestDaemonQUICResumeAfterInterrupt(t *testing.T) {
 	remote := t.TempDir()
 	writeDaemonFile(t, filepath.Join(local, "big.bin"), 64<<20, time.Unix(1_700_700_000, 0))
 	cfg := daemonTransportTestConfig(t, "quic", target.LocalToRemote, local, remote, state.BackendMSCP)
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	run, err := Sync(ctx, cfg)
+	run, err := syncWith(ctx, cfg, interruptOnceRunning(cancel, 50*time.Millisecond))
 	if err == nil {
 		t.Skip("transfer finished before the interrupt; nothing to resume")
 	}
 	if run == nil {
-		t.Skipf("interrupt landed before the run was created: %v", err)
+		t.Fatalf("Sync = %v without a run", err)
+	}
+	for _, task := range run.Tasks {
+		t.Logf("interrupted task %s: status=%s error=%s", task.Path, task.Status, task.Error)
 	}
 	resumed, err := Resume(context.Background(), Config{StateDir: cfg.StateDir}, run.ID)
 	if err != nil {
+		if resumed != nil {
+			for _, task := range resumed.Tasks {
+				t.Logf("resumed task %s: status=%s error=%s", task.Path, task.Status, task.Error)
+			}
+		}
 		t.Fatalf("QUIC resume: %v", err)
 	}
 	if resumed.Status != state.StatusCompleted {

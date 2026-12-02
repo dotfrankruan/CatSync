@@ -46,10 +46,16 @@ const (
 var sftpServerCandidates = []string{
 	"/usr/libexec/sftp-server",
 	"/usr/lib/openssh/sftp-server",
+	"/usr/libexec/openssh/sftp-server",
 }
 
 // sftpServerBin returns the first available real sftp-server, or "".
 func sftpServerBin() string {
+	if p := os.Getenv("CATSYNC_SFTP_SERVER"); p != "" {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
 	for _, p := range sftpServerCandidates {
 		if _, err := os.Stat(p); err == nil {
 			return p
