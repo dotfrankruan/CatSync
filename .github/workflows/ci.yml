@@ -48,6 +48,19 @@ jobs:
           GOFLAGS: -p=1
         run: make check
 
+      - name: Coverage
+        if: runner.os == 'Linux'
+        env:
+          GOFLAGS: -p=1
+        run: make cover
+
+      - name: Upload coverage
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage.out
+
       - name: Cross build
         run: make cross
 
@@ -59,3 +72,30 @@ jobs:
               test -x "dist/catsyncd-${os}-${cpu}"
             done
           done
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.1
+
+  vuln:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: govulncheck
+        run: make vuln
