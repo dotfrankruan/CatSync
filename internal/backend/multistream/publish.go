@@ -30,9 +30,12 @@ var (
 )
 
 // sshCommandArgv builds the argv for a controlled remote command:
-// ssh [-6] [-p N] [AuxSSHOptions] -T [user@]host cmd...  — exec'd without a
-// local shell; remote paths in remoteCmd must already be shell-quoted,
-// everything else must be constants we formatted.
+// ssh [-6] [-p N] [AuxSSHOptions] [-o BatchMode=yes] -T [user@]host cmd...
+// (BatchMode with SFTPConfig.NoPrompt) — exec'd without a local shell;
+// remote paths in remoteCmd must already be shell-quoted, everything else
+// must be constants we formatted. BatchMode follows the multiplexing
+// options, so the direct retry RunAux derives from this argv (ControlPath
+// set to none) keeps it.
 func sshCommandArgv(cfg SFTPConfig, remoteCmd []string) ([]string, error) {
 	prog := cfg.Program
 	if prog == "" {
@@ -61,6 +64,12 @@ func sshCommandArgv(cfg SFTPConfig, remoteCmd []string) ([]string, error) {
 		argv = append(argv, "-p", strconv.Itoa(cfg.Port))
 	}
 	argv = append(argv, cfg.AuxSSHOptions...)
+	if cfg.NoPrompt {
+		// Same rule as the pool's sessions: while other connections may be
+		// drawing output, these per-file commands must fail, not prompt,
+		// also when they fall back from the master to a direct login.
+		argv = append(argv, "-o", "BatchMode=yes")
+	}
 	argv = append(argv, "-T", who)
 	return append(argv, remoteCmd...), nil
 }

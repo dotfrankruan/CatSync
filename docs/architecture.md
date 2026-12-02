@@ -100,11 +100,17 @@ start can ask for input:
   SFTP and metadata over the data connection).
 - On the SSH transport, CatSync first runs one `ssh -o BatchMode=yes host true`
   probe. If it succeeds, every ssh started while the stages overlap (rsync's
-  `-e` transport, every SFTP session including a pool's first, and the
-  `mkdir`/manifest helpers) carries `-o BatchMode=yes`, so a credential that
+  `-e` transport, every SFTP session including a pool's first, the
+  `mkdir`/manifest helpers, and the per-file `touch`/`test -ef`/`find`
+  commands) carries `-o BatchMode=yes`, so a credential that
   expires mid-run makes a connection fail instead of prompting. If the probe
   fails, the stages run one after another exactly as before, and the
-  [SFTP session lifecycle](#sftp-session-lifecycle) rules apply.
+  [SFTP session lifecycle](#sftp-session-lifecycle) rules apply. A pool of
+  an overlapping stage is in background mode from its first dial, so it has
+  no per-pool probe and can never select the eager (prompting) ramp: `Warm`,
+  which every native stage runs after routing and before its files start,
+  only waits for the first session there, and a server that rejects
+  BatchMode fails the stage instead of making it prompt.
 - `--on-auth-failure retry` never prompts while stages overlap. A stage that
   fails authentication is retried after every overlapping stage returned:
   one prompt covers all failed stages, which then rerun one at a time with
@@ -119,10 +125,16 @@ parallel-rsync and the SFTP sessions of both native pools share one budget of
 single stage needs more on its own, so a stage that runs alone is never
 throttled. parallel-rsync reserves its batch slots (at most `--jobs`, leaving
 at least one for each native pool) before any stage starts, and returns slots
-as its last batches finish. Every SFTP dial waits for a free slot, so the
-pools ramp up into whatever the batches leave and grow as they finish. Each
-stage keeps its own `--jobs` limit. Short helper calls (`mkdir`, manifest, the
-probe) are not counted, as before. `connectionPeak` (the plan-time warning)
+as its last batches finish. Each native stage with work reserves one slot for
+its pool's first session, so the other pool's concurrent background dials
+cannot take it (native-small's routing decision, which parallel-rsync waits
+for, needs that session). Every other SFTP dial, including the up to
+`DialConcurrency` concurrent background dials of each pool, waits for a free
+slot before its process starts and holds it until the session (or the failed
+dial) has been reaped, so the pools ramp up into whatever the batches leave
+and grow as they finish. Each stage keeps its own `--jobs` limit. Short
+helper calls (`mkdir`, manifest, the probe, the per-file `touch`/`test
+-ef`/`find`) are not counted, as before. `connectionPeak` (the plan-time warning)
 and the daemon capacity check use the summed peak of the overlapping stages
 (the daemon check already summed both SFTP pools and the rsync exec channels).
 
@@ -217,8 +229,13 @@ the run's connection budget (see [Stage overlap](#stage-overlap)):
   reserved until its session is reaped, and a finished dial joins the pool in
   the same step that frees its slot, so live sessions, dials in flight, and
   lost sessions still being reaped never add up to more than the pool size.
-  A per-dial admission hook (a global connection budget) fits between the
-  reservation and the dial, before its deadline starts.
+  With `SFTPConfig.Admit` (the overlap's connection budget), every dial,
+  sequential or concurrent, waits for admission between the reservation and
+  the dial, before its deadline starts and without events; the slot is
+  returned once the failed dial or the session has been reaped (also for a
+  dial aborted by Close or one that completes during Close). A dial waiting
+  for admission counts against the pool size and `DialConcurrency` but not
+  against `PoolStats.Started` or `Peak`, which count connections.
 - **Interactive authentication.** The first session is dialed exactly as
   before and may prompt. For system ssh, `Warm` then dials a probe with
   `-o BatchMode=yes`. If the probe authenticates, nothing in the
@@ -235,10 +252,11 @@ the run's connection budget (see [Stage overlap](#stage-overlap)):
   only the first session (one prompt for a password user). The daemon
   transport never prompts and always ramps in the background. The per-file
   `touch`/`test -ef`/`find` helpers are separate `ssh` processes without
-  BatchMode and are not covered by this rule. With `--ssh-mux auto` they run
-  through the run's master (see [SSH connections](#ssh-connections)) and make
-  no login; without a usable master each one logs in, and may prompt, on its
-  own.
+  BatchMode and are not covered by this rule, except while stages overlap
+  (`SFTPConfig.NoPrompt`), where they carry BatchMode too. With
+  `--ssh-mux auto` they run through the run's master (see
+  [SSH connections](#ssh-connections)) and make no login; without a usable
+  master each one logs in on its own, and may prompt unless stages overlap.
 - **Failures.** The pool's first session failing fails the stage's tasks with
   the cause (checkpoints kept; an authentication cause still triggers
   `--on-auth-failure retry`). A later dial failing only stops the ramp: no

@@ -209,8 +209,9 @@ Not covered by that guarantee:
 
 - Short per-file ssh commands: setting the exact mtime of an upload
   (`touch`) and the file identity checks (`test -ef`, `find`) start one `ssh`
-  for each file, concurrently across `--jobs`, without BatchMode. With
-  `--ssh-mux auto` they run through CatSync's private master (see
+  for each file, concurrently across `--jobs`, without BatchMode (except
+  while stages overlap, below). With `--ssh-mux auto` they run through
+  CatSync's private master (see
   [SSH connection sharing](#ssh-connection-sharing)), which authenticated
   once before the transfer, so they make no login and cannot prompt. They
   log in on their own, and can each prompt while progress is drawn, when
@@ -240,9 +241,13 @@ for each native stage that copies files, and again for each
 When the new-file stages overlap ("Stages at the same time" above), the
 BatchMode check already ran once for the whole run, so none of the steps
 above can prompt: every SFTP session of every pool, the first included, is
-opened with `-o BatchMode=yes`, there is no per-stage BatchMode check, and
-there are no up-front (prompting) sessions. Each login also waits for a free
-slot in the run's connection budget before it starts.
+opened with `-o BatchMode=yes`, there is no per-stage BatchMode check,
+there are no up-front (prompting) sessions, and the per-file `touch`/`test
+-ef`/`find` commands use BatchMode too. A server that refuses BatchMode SFTP
+logins then fails the stage (with `--on-auth-failure retry`, the stage is
+retried on its own after the others finished, and may prompt then). Each
+SFTP login also waits for a free slot in the run's connection budget before
+it starts.
 
 ### SSH connection sharing
 

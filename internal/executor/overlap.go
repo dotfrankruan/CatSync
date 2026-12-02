@@ -50,10 +50,15 @@ import (
 // number --jobs × --streams has always described as the run's connection
 // estimate, and never less than any single stage needs on its own.
 // parallel-rsync reserves its batch slots (at most --jobs) before any stage
-// starts and returns them as its last batches finish; every SFTP dial waits
-// for a free slot, so the pools ramp up into whatever the rsync batches
-// leave and grow as they finish. Each stage keeps its own --jobs limit.
-// Short helper calls (mkdir, manifest) are not counted, as before.
+// starts and returns them as its last batches finish; each native stage
+// with work reserves one slot for its pool's first session, so neither
+// pool's concurrent background dials can starve the other's routing
+// decision. Every other SFTP dial (the pools dial up to DialConcurrency at
+// once) waits for a free slot before its process starts and holds it until
+// the session is reaped, so the pools ramp up into whatever the rsync
+// batches leave and grow as they finish. Each stage keeps its own --jobs
+// limit. Short helper calls (mkdir, manifest, and the per-file touch and
+// identity checks) are not counted, as before; they carry BatchMode too.
 
 // overlapBudget is the run-wide connection budget while stages overlap.
 func overlapBudget(jobs, streams int) int {
@@ -144,6 +149,13 @@ type overlapRun struct {
 
 	mu            sync.Mutex
 	smallReserved int // slots reserved for parallel-rsync, not yet claimed
+	// firstReserved holds, per native stage with work, the slot reserved
+	// for its pool's first session until that session is admitted or the
+	// stage returns. Without it one pool's concurrent background dials
+	// could take every free slot before the other pool's first session is
+	// admitted, and native-small's routing decision (which parallel-rsync
+	// waits for) would wait until native-large had finished.
+	firstReserved map[string]bool
 
 	smallRouted     chan struct{} // closed once native-small stops rerouting
 	smallRoutedOnce sync.Once
@@ -156,6 +168,37 @@ func (ov *overlapRun) takeSmallReservation() int {
 	n := ov.smallReserved
 	ov.smallReserved = 0
 	return n
+}
+
+// admitFor returns the SFTPConfig.Admit hook of one native stage's pool:
+// its first admission takes the slot reserved for the stage, every other
+// one waits for a free slot in the budget. Each returned release gives its
+// slot back exactly once.
+func (ov *overlapRun) admitFor(stage string) func(context.Context) (func(), error) {
+	return func(ctx context.Context) (func(), error) {
+		ov.mu.Lock()
+		reserved := ov.firstReserved[stage]
+		delete(ov.firstReserved, stage)
+		ov.mu.Unlock()
+		if !reserved {
+			return ov.budget.admit(ctx)
+		}
+		var once sync.Once
+		return func() { once.Do(func() { ov.budget.release(1) }) }, nil
+	}
+}
+
+// releaseFirstReservation returns a native stage's reserved first-session
+// slot when its pool never used it (no work, routed elsewhere, an early
+// return). It is idempotent.
+func (ov *overlapRun) releaseFirstReservation(stage string) {
+	ov.mu.Lock()
+	reserved := ov.firstReserved[stage]
+	delete(ov.firstReserved, stage)
+	ov.mu.Unlock()
+	if reserved {
+		ov.budget.release(1)
+	}
 }
 
 // transferStage is one stage of the overlap group.
@@ -266,11 +309,21 @@ func (e *Executor) planOverlap(ctx context.Context) *overlapRun {
 		noPrompt = true
 	}
 	ov := &overlapRun{
-		budget:      newConnBudget(limit),
-		noPrompt:    noPrompt,
-		smallRouted: make(chan struct{}),
+		budget:        newConnBudget(limit),
+		noPrompt:      noPrompt,
+		smallRouted:   make(chan struct{}),
+		firstReserved: map[string]bool{},
 	}
 	ov.smallReserved = ov.budget.tryAcquire(reserve)
+	// reserve leaves at least one slot per native stage with work.
+	for _, st := range []struct {
+		name string
+		work bool
+	}{{"native-small", sftpSmall > 0}, {"native-large", large > 0}} {
+		if st.work && ov.budget.tryAcquire(1) == 1 {
+			ov.firstReserved[st.name] = true
+		}
+	}
 	return ov
 }
 
@@ -336,6 +389,9 @@ func (e *Executor) runNewFileStages(ctx context.Context) []stageResult {
 		wg.Add(1)
 		go func(i int, st transferStage) {
 			defer wg.Done()
+			// A first-session slot its pool never used goes back to the
+			// others.
+			defer ov.releaseFirstReservation(st.name)
 			switch st.backend {
 			case state.BackendFPSync:
 				select {

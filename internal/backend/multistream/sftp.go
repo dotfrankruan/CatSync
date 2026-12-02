@@ -90,8 +90,10 @@ type SFTPConfig struct {
 	// NoPrompt tells a SessionPool that the caller has already proven the
 	// ssh configuration authenticates without input and that other
 	// connections may be drawing output: every session, including the
-	// first, is dialed with BatchMode and ramps up in the background. It
-	// has no effect on the Dial transport, which never prompts.
+	// first, is dialed with BatchMode and ramps up in the background, and
+	// the per-file ssh commands (touch, test -ef, the find identity check)
+	// carry BatchMode too. It has no effect on the Dial transport, which
+	// never prompts.
 	NoPrompt bool
 	// Admit, when set, is called by a SessionPool before every dial
 	// (session 0, the BatchMode probe, eager and concurrent background ramp

@@ -46,7 +46,7 @@ func (e *Executor) newStagePool(ctx context.Context, stage string, files, stream
 	if ov := e.overlap; ov != nil {
 		// Overlapping stages: every session waits for a slot in the run's
 		// connection budget, and none may prompt.
-		cfg.Admit = ov.budget.admit
+		cfg.Admit = ov.admitFor(stage)
 		cfg.NoPrompt = ov.noPrompt
 	}
 	sp.cfg = cfg
