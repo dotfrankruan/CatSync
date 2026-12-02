@@ -8,10 +8,15 @@
 // use the master: multiplexing them onto one TCP connection would make every
 // stream share one congestion window and the SSH channel windows of one
 // connection, which defeats multi-stream throughput. With ModeAuto they pass
-// StreamOptions, an explicit opt-out that also overrides a ControlMaster or
-// ControlPath the user set in ssh_config. ModeOff adds no multiplexing
+// StreamOptions, an explicit opt-out. Callers use Probe (ssh -G) first and
+// fall back to ModeOff when ssh_config already gives the host a ControlPath,
+// so a user's own master is never overridden. ModeOff adds no multiplexing
 // options anywhere, so ssh_config alone decides, exactly as before this
 // package existed.
+//
+// Auxiliary commands built with Master.ClientOptions must run through
+// Master.Run, which bounds concurrent mux sessions and recovers from
+// refused sessions and dead masters (aux.go).
 //
 // Multiplexing is Unix-only: Windows OpenSSH does not implement
 // ControlMaster, so on Windows Supported reports false, Start returns
@@ -44,11 +49,38 @@ func ValidMode(s string) bool { return s == ModeAuto || s == ModeOff }
 // multiplexing (Windows).
 var ErrUnsupported = errors.New("sshmux: ssh connection multiplexing is not supported on this platform")
 
-// DefaultPersist is the master's ControlPersist idle timeout. It is the
+// DefaultPersist is the master's ControlPersist idle timeout: the
 // backstop that ends a master CatSync could not stop with "ssh -O exit"
-// (for example after SIGKILL). An idle gap longer than this during a run
-// makes the master exit; later auxiliary commands then connect directly.
-const DefaultPersist = 10 * time.Minute
+// (SIGKILL, a crash). OpenSSH counts it only while no mux client is
+// connected, so during a run Master keeps it from expiring with a local
+// control-socket probe every KeepaliveInterval. After CatSync dies, the
+// master and its authenticated socket outlive it by at most this long.
+const DefaultPersist = 60 * time.Second
+
+// KeepaliveInterval is how often a running Master probes its control
+// socket. Each probe is a local connect that reads the master's hello; it
+// resets the ControlPersist idle timer (any mux client channel counts as
+// open in OpenSSH's channel_still_open) and detects a master that exited.
+// It sends nothing over the network. It is a third of DefaultPersist, so
+// two probes can be delayed before the master could time out.
+const KeepaliveInterval = DefaultPersist / 3
+
+// DefaultMaxClients bounds the auxiliary commands that use the master at
+// the same time. Every one is a session channel on the master's single
+// connection, and sshd's MaxSessions (default 10, set to 2 by some
+// hardening guides, and counted per connection) caps them together. Two
+// stays within the common hardened value, and the commands are short
+// (touch, test -ef, find, mkdir -p), so more in flight would save little.
+// Commands beyond the cap wait for a slot; they never connect on their own.
+const DefaultMaxClients = 2
+
+// DefaultConnectTimeout is the ConnectTimeout, in seconds, added to the
+// master argv only, and only when ssh -G reports none for the host. It
+// bounds the TCP connect and the SSH banner exchange, so a blackholed host
+// costs at most this long before the direct commands report the real
+// error. It does not bound authentication, so typing a password or
+// touching a hardware key is never cut short.
+const DefaultConnectTimeout = 30
 
 // Keepalive settings for the master only. A master whose TCP connection
 // silently died would otherwise accept mux requests and stall them until
@@ -97,6 +129,19 @@ type Config struct {
 	BaseDir string
 	// Persist overrides DefaultPersist; non-positive selects the default.
 	Persist time.Duration
+	// Keepalive overrides KeepaliveInterval (tests); non-positive selects
+	// Persist/3.
+	Keepalive time.Duration
+	// MaxClients overrides DefaultMaxClients; non-positive selects the
+	// default.
+	MaxClients int
+	// ConnectTimeout adds -o ConnectTimeout=N (seconds) to the master
+	// argv; zero adds nothing, so ssh_config decides.
+	ConnectTimeout int
+	// Warn receives one-line notices about connection sharing ending
+	// during the run (master exited, sessions refused); nil drops them.
+	// It is called at most once per Master.
+	Warn func(msg string)
 }
 
 func (c Config) program() string {
@@ -151,19 +196,38 @@ func (c Config) leadingArgs() []string {
 // ssh_config, so a user's own ControlMaster/ControlPath/ControlPersist for
 // the host cannot redirect CatSync's private socket.
 func (c Config) masterArgs(sock string) []string {
-	persist := c.Persist
-	if persist <= 0 {
-		persist = DefaultPersist
-	}
 	args := c.leadingArgs()
 	args = append(args,
 		"-o", "ControlMaster=yes",
 		"-o", "ControlPath="+sock,
-		"-o", "ControlPersist="+strconv.Itoa(int(persist/time.Second)),
+		"-o", "ControlPersist="+strconv.Itoa(int(c.persist()/time.Second)),
 		"-o", "ServerAliveInterval="+strconv.Itoa(serverAliveInterval),
-		"-o", "ServerAliveCountMax="+strconv.Itoa(serverAliveCountMax),
-		"-N", "-f", c.who())
-	return args
+		"-o", "ServerAliveCountMax="+strconv.Itoa(serverAliveCountMax))
+	if c.ConnectTimeout > 0 {
+		args = append(args, "-o", "ConnectTimeout="+strconv.Itoa(c.ConnectTimeout))
+	}
+	return append(args, "-N", "-f", c.who())
+}
+
+func (c Config) persist() time.Duration {
+	if c.Persist <= 0 {
+		return DefaultPersist
+	}
+	return c.Persist
+}
+
+func (c Config) keepalive() time.Duration {
+	if c.Keepalive > 0 {
+		return c.Keepalive
+	}
+	return c.persist() / 3
+}
+
+func (c Config) maxClients() int {
+	if c.MaxClients <= 0 {
+		return DefaultMaxClients
+	}
+	return c.MaxClients
 }
 
 // exitArgs is the argv (after the program) that asks the master to exit.
@@ -174,8 +238,10 @@ func (c Config) exitArgs(sock string) []string {
 
 // clientOptions are the options of one auxiliary command: use the master
 // when its socket answers, never become a master. When the socket is
-// missing or refuses connections (the master exited or died), OpenSSH falls
-// back to a normal direct connection.
+// missing or refuses connections (the master exited or died), or the
+// master's session request fails, OpenSSH itself falls back to a normal
+// direct connection (mux.c muxclient returns -1 and ssh.c connects).
+// Master.Run adds the cases OpenSSH does not cover; see aux.go.
 func clientOptions(sock string) []string {
 	return []string{"-o", "ControlMaster=no", "-o", "ControlPath=" + sock}
 }
@@ -199,4 +265,16 @@ func validControlPath(p string) error {
 		return fmt.Errorf("sshmux: control socket path %q is not absolute", p)
 	}
 	return nil
+}
+
+// firstLineSuffix renders the first line of ssh diagnostics as " (line)".
+func firstLineSuffix(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	if s == "" {
+		return ""
+	}
+	return " (" + strings.TrimSpace(s) + ")"
 }

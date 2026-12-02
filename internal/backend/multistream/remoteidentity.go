@@ -27,7 +27,8 @@ func remoteFileIdentity(ctx context.Context, cfg SFTPConfig, remotePath string) 
 		return 0, time.Time{}, err
 	}
 	var stdout, stderr strings.Builder
-	if err := process.Run(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stdout: &stdout, Stderr: &stderr}); err != nil {
+	// The script only reads (test, find -printf).
+	if err := cfg.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stdout: &stdout, Stderr: &stderr}); err != nil {
 		detail := strings.TrimSpace(stderr.String())
 		if detail != "" {
 			return 0, time.Time{}, fmt.Errorf("multistream: stat remote source: %w (%s)", err, detail)

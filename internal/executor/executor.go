@@ -323,9 +323,10 @@ type Executor struct {
 
 	// mux is the run's private ssh multiplexing master (nil when off,
 	// unsupported, or it could not start); muxTried prevents a second
-	// start attempt. See sshmux.go.
+	// start attempt, and muxMode is the mode it settled on. See sshmux.go.
 	mux      *sshmux.Master
 	muxTried bool
+	muxMode  string
 }
 
 func newExecutor(cfg Config) (*Executor, error) {
@@ -630,7 +631,7 @@ func (e *Executor) collectManifest(ctx context.Context, dest target.Destination,
 	}
 	var stdout, stderr strings.Builder
 	err = e.withConnection(func() error {
-		return process.Run(ctx, process.Spec{
+		return e.runAux(ctx, process.Spec{
 			Name:   argv[0],
 			Args:   argv[1:],
 			Env:    e.cfg.Env,
@@ -671,7 +672,7 @@ func (e *Executor) collectRemoteSource(ctx context.Context, source target.Destin
 	}
 	var stdout, stderr strings.Builder
 	runErr := e.withConnection(func() error {
-		return process.Run(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: e.cfg.Env, Stdout: &stdout, Stderr: &stderr})
+		return e.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: e.cfg.Env, Stdout: &stdout, Stderr: &stderr})
 	})
 	if runErr != nil {
 		var exitErr *process.ExitError
@@ -738,7 +739,7 @@ func (e *Executor) mkdirRemoteParents(ctx context.Context, dest target.Destinati
 	}
 	var stderr strings.Builder
 	if err := e.withConnection(func() error {
-		return process.Run(ctx, process.Spec{
+		return e.runAux(ctx, process.Spec{
 			Name:   argv[0],
 			Args:   argv[1:],
 			Env:    e.cfg.Env,

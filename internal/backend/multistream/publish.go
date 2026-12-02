@@ -80,7 +80,16 @@ func setRemoteMtime(ctx context.Context, cfg SFTPConfig, p string, mtime time.Ti
 	if err != nil {
 		return err
 	}
-	return process.Run(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stderr: cfg.Stderr})
+	return cfg.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stderr: cfg.Stderr})
+}
+
+// runAux runs one controlled command through cfg.RunAux, else process.Run.
+// touch -m -d @T sets an absolute time, so running it twice is harmless.
+func (cfg SFTPConfig) runAux(ctx context.Context, spec process.Spec) error {
+	if cfg.RunAux != nil {
+		return cfg.RunAux(ctx, spec)
+	}
+	return process.Run(ctx, spec)
 }
 
 // remoteSameFile runs `test a -ef b` over a controlled ssh command and
@@ -93,7 +102,8 @@ func remoteSameFile(ctx context.Context, cfg SFTPConfig, a, b string) (bool, err
 	if err != nil {
 		return false, err
 	}
-	err = process.Run(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stderr: cfg.Stderr})
+	// test -ef is read-only.
+	err = cfg.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stderr: cfg.Stderr})
 	if err == nil {
 		return true, nil
 	}

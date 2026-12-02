@@ -48,6 +48,11 @@ type SFTPConfig struct {
 	// before -T. The executor sets them to route those commands through the
 	// run's multiplexing master. Nil adds nothing.
 	AuxSSHOptions []string
+	// RunAux runs those short controlled commands; nil selects
+	// process.Run. The executor sets it to its multiplexing master's Run,
+	// which caps concurrent mux sessions and retries a refused one over a
+	// direct connection. Every command run through it is idempotent.
+	RunAux func(ctx context.Context, spec process.Spec) error
 	// Env lists environment additions for the ssh process (see
 	// process.Spec.Env); values are never printed or logged.
 	Env []string

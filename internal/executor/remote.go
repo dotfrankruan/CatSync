@@ -190,7 +190,7 @@ func (r sshRemote) EnsureDestRoot(ctx context.Context) error {
 	}
 	var stderr strings.Builder
 	if err := r.e.withConnection(func() error {
-		return process.Run(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: r.e.cfg.Env, Stderr: &stderr})
+		return r.e.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: r.e.cfg.Env, Stderr: &stderr})
 	}); err != nil {
 		detail := strings.TrimSpace(stderr.String())
 		if detail != "" {
@@ -431,6 +431,7 @@ func (e *Executor) sshSFTPConfig() multistream.SFTPConfig {
 		},
 		StreamSSHOptions: e.streamSSHOptions(),
 		AuxSSHOptions:    e.auxSSHOptions(e.destTarget()),
+		RunAux:           e.mux.Run,
 	}
 }
 

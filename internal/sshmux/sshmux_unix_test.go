@@ -158,7 +158,7 @@ func TestStartAndClose(t *testing.T) {
 		t.Fatalf("ssh invocations = %d, want master start and -O exit: %v", len(invs), invs)
 	}
 	wantStart := []string{"-6", "-p", "2222", "-o", "ControlMaster=yes", "-o", "ControlPath=" + m.SocketPath(),
-		"-o", "ControlPersist=600", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-N", "-f", "u@h"}
+		"-o", "ControlPersist=60", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-N", "-f", "u@h"}
 	if !reflect.DeepEqual(invs[0].Args, wantStart) {
 		t.Errorf("master argv = %v\nwant %v", invs[0].Args, wantStart)
 	}

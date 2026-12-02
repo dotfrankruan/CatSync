@@ -83,14 +83,16 @@ func (m *muxEnv) assertCleanedUp() {
 }
 
 type sshKinds struct {
-	master, exit, sftp, aux []mockexec.Invocation
+	probe, master, exit, sftp, aux []mockexec.Invocation
 }
 
 func classifySSH(invs []mockexec.Invocation) sshKinds {
 	var k sshKinds
 	for _, inv := range toolInvocations(invs, "ssh") {
-		joined := strings.Join(inv.Args, "\x00")
+		joined := "\x00" + strings.Join(inv.Args, "\x00")
 		switch {
+		case strings.Contains(joined, "\x00-G\x00"):
+			k.probe = append(k.probe, inv)
 		case strings.Contains(joined, "ControlMaster=yes"):
 			k.master = append(k.master, inv)
 		case strings.Contains(joined, "\x00-O\x00"):
@@ -161,7 +163,7 @@ func TestSSHMuxNativeCommandShapes(t *testing.T) {
 		t.Errorf("control socket %q is not inside a private directory under %q", sock, mux.base)
 	}
 	wantMaster := []string{"-6", "-p", "2222", "-o", "ControlMaster=yes", "-o", "ControlPath=" + sock,
-		"-o", "ControlPersist=600", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-N", "-f", "u@h"}
+		"-o", "ControlPersist=60", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=30", "-N", "-f", "u@h"}
 	if !reflect.DeepEqual(k.master[0].Args, wantMaster) {
 		t.Errorf("master argv = %v\nwant %v", k.master[0].Args, wantMaster)
 	}
@@ -170,7 +172,11 @@ func TestSSHMuxNativeCommandShapes(t *testing.T) {
 		t.Errorf("exit argv = %v\nwant %v", k.exit[0].Args, wantExit)
 	}
 	ssh := toolInvocations(invs, "ssh")
-	if !reflect.DeepEqual(ssh[0].Args, wantMaster) || !reflect.DeepEqual(ssh[len(ssh)-1].Args, wantExit) {
+	wantProbe := []string{"-6", "-p", "2222", "-G", "u@h"}
+	if !reflect.DeepEqual(ssh[0].Args, wantProbe) {
+		t.Errorf("first ssh argv = %v, want the ssh -G probe %v", ssh[0].Args, wantProbe)
+	}
+	if !reflect.DeepEqual(ssh[1].Args, wantMaster) || !reflect.DeepEqual(ssh[len(ssh)-1].Args, wantExit) {
 		t.Error("the master must start before every other ssh command and exit after all of them")
 	}
 	wantAuxPrefix := []string{"-6", "-p", "2222", "-o", "ControlMaster=no", "-o", "ControlPath=" + sock}
@@ -408,4 +414,303 @@ func TestSSHMuxInvalidMode(t *testing.T) {
 	if _, err := Resume(context.Background(), Config{StateDir: h.stateDir, SSHMux: "yes"}, ""); !errors.Is(err, ErrInvalidConfig) {
 		t.Errorf("Resume with --ssh-mux yes = %v, want ErrInvalidConfig", err)
 	}
+}
+
+// muxStats reads the emulated master's event log: sessions opened (with
+// the number open at that moment), refusals, and OpenSSH-style direct
+// fallbacks after a refusal.
+func muxStats(t *testing.T, path string) (opens []int, refused, fellBack int) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		switch {
+		case strings.HasPrefix(line, "open "):
+			n, _ := strconv.Atoi(strings.TrimPrefix(line, "open "))
+			opens = append(opens, n)
+		case line == "refused":
+			refused++
+		case line == "direct-after-refusal":
+			fellBack++
+		}
+	}
+	return opens, refused, fellBack
+}
+
+// maxSessionsRun uploads eight small files over native SFTP with --jobs 4
+// against an emulated sshd MaxSessions 2. Each publish runs touch through
+// the master; the mock holds every mux session open for a while so the
+// four jobs overlap.
+func maxSessionsRun(t *testing.T, extraEnv ...string) (*harness, *state.Run, string, string, error) {
+	t.Helper()
+	if !mockexec.SFTPServerAvailable() {
+		t.Skip("real sftp-server is unavailable")
+	}
+	mux := newMuxEnv(t)
+	h := newHarness(t)
+	var recs []string
+	for i := 0; i < 8; i++ {
+		rel := "f" + strconv.Itoa(i) + ".txt"
+		h.writeSrc(rel, 100+i)
+		recs = append(recs, h.newFileRecord(rel))
+	}
+	post := h.writeManifest("post", manifestContent(recs...))
+	h.scriptSSHFreshDest(post)
+	stats := filepath.Join(t.TempDir(), "mux-stats")
+	cfg := noRsyncConfig(h)
+	cfg.Jobs = 4
+	cfg.SSHMux = "auto"
+	cfg.Env = h.nativeEnv(append([]string{mux.env(), mockexec.EnvMuxStats + "=" + stats,
+		mockexec.EnvMuxMaxSessions + "=2", mockexec.EnvMuxHoldMS + "=150"}, extraEnv...)...)
+	var stderr bytes.Buffer
+	cfg.Stderr = &stderr
+	run, err := Sync(context.Background(), cfg)
+	mux.assertCleanedUp()
+	return h, run, stats, stderr.String(), err
+}
+
+func assertCompleted(t *testing.T, h *harness, run *state.Run, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if run.Status != state.StatusCompleted {
+		t.Fatalf("run = %s (%q), want completed", run.Status, run.Error)
+	}
+	for _, task := range run.Tasks {
+		if task.Status != state.StatusCompleted {
+			t.Errorf("task %s = %s (%q)", task.Path, task.Status, task.Error)
+		}
+		if _, err := os.Stat(filepath.Join(h.remoteDir, task.Path)); err != nil {
+			t.Errorf("%s not published: %v", task.Path, err)
+		}
+	}
+}
+
+// TestSSHMuxMaxSessionsDefaultCap: MaxSessions 2, --jobs 4, default cap:
+// the master never has more than two sessions open, nothing is refused,
+// and every touch still goes through it.
+func TestSSHMuxMaxSessionsDefaultCap(t *testing.T) {
+	h, run, stats, stderr, err := maxSessionsRun(t)
+	assertCompleted(t, h, run, err)
+	opens, refused, _ := muxStats(t, stats)
+	if refused != 0 {
+		t.Errorf("refused sessions = %d, want 0", refused)
+	}
+	if len(opens) < 8 {
+		t.Errorf("mux sessions = %d, want at least one per published file", len(opens))
+	}
+	for _, n := range opens {
+		if n > 2 {
+			t.Errorf("%d sessions open at once on the master, over MaxSessions 2", n)
+		}
+	}
+	if strings.Contains(stderr, "connection sharing stopped") {
+		t.Errorf("master abandoned:\n%s", stderr)
+	}
+}
+
+// TestSSHMuxMaxSessionsFallback: the same run with the cap raised to four
+// and a mux client whose refusal is fatal (exit 255). Refused sessions are
+// retried over a direct connection, the transfer completes, and the
+// refusal never reaches stderr.
+func TestSSHMuxMaxSessionsFallback(t *testing.T) {
+	old := sshMuxMaxClients
+	sshMuxMaxClients = 4
+	t.Cleanup(func() { sshMuxMaxClients = old })
+	h, run, stats, stderr, err := maxSessionsRun(t, mockexec.EnvMuxRefuseFatal+"=1")
+	assertCompleted(t, h, run, err)
+	_, refused, _ := muxStats(t, stats)
+	if refused == 0 {
+		t.Fatal("no session was refused; the fallback was not exercised")
+	}
+	direct := 0
+	for _, inv := range classifySSH(h.invocations()).aux {
+		for _, a := range inv.Args {
+			if a == "ControlPath=none" {
+				direct++
+			}
+		}
+	}
+	if direct < refused {
+		t.Errorf("direct retries = %d, want at least one per refusal (%d)", direct, refused)
+	}
+	if strings.Contains(stderr, "mux_client") || strings.Contains(stderr, "Session open refused") {
+		t.Errorf("mux diagnostics reached stderr:\n%s", stderr)
+	}
+}
+
+// TestSSHMuxMaxSessionsOneOpenSSHFallback: MaxSessions 1 with OpenSSH's own
+// fallback after a refusal: the run completes with clean stderr and the
+// cap drops to one instead of abandoning the master.
+func TestSSHMuxMaxSessionsOneOpenSSHFallback(t *testing.T) {
+	h, run, stats, stderr, err := maxSessionsRun(t, mockexec.EnvMuxMaxSessions+"=1")
+	assertCompleted(t, h, run, err)
+	opens, refused, fellBack := muxStats(t, stats)
+	if refused != fellBack {
+		t.Errorf("refused = %d, OpenSSH fallbacks = %d; want equal", refused, fellBack)
+	}
+	if refused > 2 {
+		t.Errorf("refused = %d; the cap should drop to one after the first refusals", refused)
+	}
+	for _, n := range opens {
+		if n > 1 {
+			t.Errorf("%d sessions open at once, over MaxSessions 1", n)
+		}
+	}
+	if strings.Contains(stderr, "mux_client") || strings.Contains(stderr, "connection sharing stopped") {
+		t.Errorf("stderr:\n%s", stderr)
+	}
+}
+
+// muxProbeRun is rsyncMuxRun with an ssh -G output override.
+func muxProbeRun(t *testing.T, mux *muxEnv, extraEnv ...string) (*harness, *bytes.Buffer, error) {
+	t.Helper()
+	h, _, stderr, err := rsyncMuxRun(t, mux, "auto", "exit=0", extraEnv...)
+	return h, stderr, err
+}
+
+func assertNoMuxOptions(t *testing.T, h *harness) {
+	t.Helper()
+	for _, inv := range h.invocations() {
+		for _, a := range inv.Args {
+			if strings.Contains(a, "ControlMaster=") || strings.Contains(a, "ControlPath=") {
+				t.Errorf("%s argv carries a multiplexing option: %v", inv.Tool, inv.Args)
+			}
+		}
+	}
+	if got, want := rsyncTransport(t, toolInvocations(h.invocations(), "rsync")[0]), h.progs["ssh"]; got != want {
+		t.Errorf("rsync -e = %q, want %q", got, want)
+	}
+}
+
+// TestSSHMuxHonorsUserControlMaster: ssh_config gives the host a
+// ControlPath, so auto mode keeps the user's own connection sharing: no
+// private master, no opt-out on data streams, and one notice before the
+// transfer that names the path and --ssh-mux off.
+func TestSSHMuxHonorsUserControlMaster(t *testing.T) {
+	mux := newMuxEnv(t)
+	h, stderr, err := muxProbeRun(t, mux, mockexec.EnvSSHConfigDump+"=controlmaster auto\ncontrolpath /home/u/.ssh/cm-abc\ncontrolpersist 300\nconnecttimeout none\n")
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	assertNoMuxOptions(t, h)
+	if len(mux.masterPIDs()) != 0 {
+		t.Error("a private master started although ssh_config has its own")
+	}
+	msg := stderr.String()
+	if strings.Count(msg, "ControlPath /home/u/.ssh/cm-abc") != 1 || !strings.Contains(msg, "--ssh-mux off") {
+		t.Errorf("want exactly one notice naming the ControlPath and --ssh-mux off:\n%s", msg)
+	}
+	if k := classifySSH(h.invocations()); len(k.probe) != 1 {
+		t.Errorf("ssh -G probes = %d, want 1", len(k.probe))
+	}
+}
+
+// TestSSHMuxProbeFailureIsHarmless: an ssh that cannot print its
+// configuration gets no multiplexing options at all, and the run succeeds.
+func TestSSHMuxProbeFailureIsHarmless(t *testing.T) {
+	mux := newMuxEnv(t)
+	h, stderr, err := muxProbeRun(t, mux, mockexec.EnvSSHConfigDumpFail+"=1")
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	assertNoMuxOptions(t, h)
+	if !strings.Contains(stderr.String(), "ssh connection sharing is off for this run") {
+		t.Errorf("stderr lacks the notice:\n%s", stderr.String())
+	}
+	mux.assertCleanedUp()
+}
+
+// TestSSHMuxKeepsUserConnectTimeout: ConnectTimeout is added to the master
+// only when ssh_config sets none.
+func TestSSHMuxKeepsUserConnectTimeout(t *testing.T) {
+	mux := newMuxEnv(t)
+	h, _, err := muxProbeRun(t, mux, mockexec.EnvSSHConfigDump+"=controlmaster false\nconnecttimeout 7\n")
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	k := classifySSH(h.invocations())
+	if len(k.master) != 1 {
+		t.Fatalf("master starts = %d, want 1", len(k.master))
+	}
+	for _, a := range k.master[0].Args {
+		if strings.HasPrefix(a, "ConnectTimeout=") {
+			t.Errorf("master argv overrides the user's ConnectTimeout: %v", k.master[0].Args)
+		}
+	}
+	for _, inv := range append(k.aux, k.exit...) {
+		for _, a := range inv.Args {
+			if strings.HasPrefix(a, "ConnectTimeout=") {
+				t.Errorf("ConnectTimeout leaked beyond the master: %v", inv.Args)
+			}
+		}
+	}
+	mux.assertCleanedUp()
+}
+
+// TestSSHMuxDryRunStartsNoMaster: sync --dry-run, like plan, never starts a
+// master or adds multiplexing options.
+func TestSSHMuxDryRunStartsNoMaster(t *testing.T) {
+	mux := newMuxEnv(t)
+	h := newHarness(t)
+	h.writeSrc("small.txt", 10)
+	h.writeScript("ssh", "match=if [ -d\nexit=42\n")
+	h.writeScript("rsync", "exit=0")
+	cfg := h.config()
+	cfg.Env = append(cfg.Env, mux.env())
+	cfg.SSHMux = "auto"
+	cfg.DryRun = true
+	cfg.Mirror = true
+	if _, err := Sync(context.Background(), cfg); err != nil {
+		t.Fatalf("Sync --dry-run: %v", err)
+	}
+	for _, inv := range h.invocations() {
+		for _, a := range inv.Args {
+			if strings.Contains(a, "Control") || a == "-G" {
+				t.Errorf("dry run %s argv carries multiplexing: %v", inv.Tool, inv.Args)
+			}
+		}
+	}
+	if len(mux.masterPIDs()) != 0 {
+		t.Error("a dry run started a master")
+	}
+	mux.assertCleanedUp()
+}
+
+// TestSSHMuxOffNativeSFTP: --ssh-mux off on the native SFTP path adds no
+// multiplexing option to any ssh command, starts no master, and does not
+// run ssh -G.
+func TestSSHMuxOffNativeSFTP(t *testing.T) {
+	if !mockexec.SFTPServerAvailable() {
+		t.Skip("real sftp-server is unavailable")
+	}
+	mux := newMuxEnv(t)
+	h := newHarness(t)
+	h.writeSrc("huge.bin", 4096)
+	h.writeSrc("a.txt", 10)
+	post := h.writeManifest("post", manifestContent(h.newFileRecord("huge.bin"), h.newFileRecord("a.txt")))
+	h.scriptSSHFreshDest(post)
+	cfg := noRsyncConfig(h)
+	cfg.Env = h.nativeEnv(mux.env())
+	cfg.SSHMux = "off"
+	run, err := Sync(context.Background(), cfg)
+	assertCompleted(t, h, run, err)
+	k := classifySSH(h.invocations())
+	if len(k.sftp) == 0 {
+		t.Fatal("no SFTP sessions")
+	}
+	if len(k.probe) != 0 || len(k.master) != 0 || len(k.exit) != 0 {
+		t.Errorf("probe/master/exit = %d/%d/%d with --ssh-mux off", len(k.probe), len(k.master), len(k.exit))
+	}
+	for _, inv := range toolInvocations(h.invocations(), "ssh") {
+		for _, a := range inv.Args {
+			if strings.Contains(a, "Control") {
+				t.Errorf("ssh argv carries a multiplexing option with --ssh-mux off: %v", inv.Args)
+			}
+		}
+	}
+	mux.assertCleanedUp()
 }

@@ -54,15 +54,15 @@ func TestCommandShapes(t *testing.T) {
 		{
 			name: "plain",
 			cfg:  Config{Host: "h"},
-			master: []string{"-o", "ControlMaster=yes", "-o", "ControlPath=" + sock, "-o", "ControlPersist=600",
+			master: []string{"-o", "ControlMaster=yes", "-o", "ControlPath=" + sock, "-o", "ControlPersist=60",
 				"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-N", "-f", "h"},
 			exit: []string{"-o", "ControlPath=" + sock, "-O", "exit", "h"},
 		},
 		{
 			name: "ipv6 port user",
-			cfg:  Config{User: "u", Host: "2001:db8::1", Port: 2222, IPv6: true, Persist: 90 * time.Second},
+			cfg:  Config{User: "u", Host: "2001:db8::1", Port: 2222, IPv6: true, Persist: 90 * time.Second, ConnectTimeout: 30},
 			master: []string{"-6", "-p", "2222", "-o", "ControlMaster=yes", "-o", "ControlPath=" + sock, "-o", "ControlPersist=90",
-				"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-N", "-f", "u@2001:db8::1"},
+				"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=30", "-N", "-f", "u@2001:db8::1"},
 			exit: []string{"-6", "-p", "2222", "-o", "ControlPath=" + sock, "-O", "exit", "u@2001:db8::1"},
 		},
 	}

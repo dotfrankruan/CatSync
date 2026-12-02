@@ -68,7 +68,7 @@ func (e *Executor) detectRemoteHashTool(ctx context.Context) (remoteHashTool, er
 		return "", err
 	}
 	var stdout, stderr strings.Builder
-	if err := process.Run(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: e.cfg.Env, Stdout: &stdout, Stderr: &stderr}); err != nil {
+	if err := e.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: e.cfg.Env, Stdout: &stdout, Stderr: &stderr}); err != nil {
 		return "", fmt.Errorf("detect remote SHA-256 utility: %w%s", err, stderrSuffix(stderr.String()))
 	}
 	tool := remoteHashTool(strings.TrimSpace(stdout.String()))
@@ -116,7 +116,7 @@ func (e *Executor) remoteHashes(ctx context.Context, tool remoteHashTool, tasks 
 			return nil, err
 		}
 		var stdout, stderr strings.Builder
-		if err := process.Run(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: e.cfg.Env, Stdout: &stdout, Stderr: &stderr}); err != nil {
+		if err := e.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: e.cfg.Env, Stdout: &stdout, Stderr: &stderr}); err != nil {
 			return nil, fmt.Errorf("remote SHA-256 with %s: %w%s", tool, err, stderrSuffix(stderr.String()))
 		}
 		if err := parseHashRecords(stdout.String(), result); err != nil {

@@ -417,10 +417,13 @@ func TestCLIIPv6CommandShapes(t *testing.T) {
 			t.Errorf("SFTP argv carries the remote path: %v", sftpArgv)
 		}
 	}
-	// --ssh-mux auto (the default) composes with -6 and -p: one master
-	// first, -O exit last, auxiliary commands through the master, SFTP
-	// data sessions explicitly opted out.
-	master := ssh[0].Args
+	// --ssh-mux auto (the default) composes with -6 and -p: the ssh -G
+	// configuration probe first, then one master, -O exit last, auxiliary
+	// commands through the master, SFTP data sessions explicitly opted out.
+	if want := []string{"-6", "-p", "2222", "-G", "user@2001:db8::1"}; !reflect.DeepEqual(ssh[0].Args, want) {
+		t.Errorf("first ssh argv = %v, want the configuration probe %v", ssh[0].Args, want)
+	}
+	master := ssh[1].Args
 	var sock string
 	for _, a := range master {
 		if p, ok := strings.CutPrefix(a, "ControlPath="); ok {
@@ -428,9 +431,10 @@ func TestCLIIPv6CommandShapes(t *testing.T) {
 		}
 	}
 	wantMaster := []string{"-6", "-p", "2222", "-o", "ControlMaster=yes", "-o", "ControlPath=" + sock,
-		"-o", "ControlPersist=600", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-N", "-f", "user@2001:db8::1"}
+		"-o", "ControlPersist=60", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=30",
+		"-N", "-f", "user@2001:db8::1"}
 	if sock == "" || !reflect.DeepEqual(master, wantMaster) {
-		t.Fatalf("first ssh argv = %v, want the master start %v", master, wantMaster)
+		t.Fatalf("second ssh argv = %v, want the master start %v", master, wantMaster)
 	}
 	if !strings.HasPrefix(sock, "/tmp/catsync-") || len(sock) > 86 {
 		t.Errorf("control socket %q is not a short /tmp path", sock)
@@ -444,7 +448,7 @@ func TestCLIIPv6CommandShapes(t *testing.T) {
 	}
 	wantSFTP := []string{"-6", "-p", "2222", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-T", "-s", "user@2001:db8::1", "sftp"}
 	wantAux := []string{"-6", "-p", "2222", "-o", "ControlMaster=no", "-o", "ControlPath=" + sock}
-	for _, inv := range ssh[1 : len(ssh)-1] {
+	for _, inv := range ssh[2 : len(ssh)-1] {
 		joined := strings.Join(inv.Args, "\x00")
 		if strings.Contains(joined, "\x00-s\x00") {
 			if !reflect.DeepEqual(inv.Args, wantSFTP) {
