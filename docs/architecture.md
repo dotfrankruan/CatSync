@@ -99,7 +99,10 @@ start can ask for input:
 - The daemon transport never prompts (rsync goes through the local rsh agent,
   SFTP and metadata over the data connection).
 - On the SSH transport, CatSync first runs one `ssh -o BatchMode=yes host true`
-  probe. If it succeeds, every ssh started while the stages overlap (rsync's
+  probe, bounded at 15 s: BatchMode does not stop ssh from waiting, silently,
+  for a security key that needs a touch, so a probe that has not finished by
+  then counts as "may prompt" and the stages run one after another with a
+  message that names the likely cause. If it succeeds, every ssh started while the stages overlap (rsync's
   `-e` transport, every SFTP session including a pool's first, the
   `mkdir`/manifest helpers, and the per-file `touch`/`test -ef`/`find`
   commands) carries `-o BatchMode=yes`, so a credential that
@@ -110,11 +113,33 @@ start can ask for input:
   no per-pool probe and can never select the eager (prompting) ramp: `Warm`,
   which every native stage runs after routing and before its files start,
   only waits for the first session there, and a server that rejects
-  BatchMode fails the stage instead of making it prompt.
+  BatchMode fails the stage instead of making it prompt. That first session
+  has the same BatchMode deadline as the pool's other BatchMode dials (15 s,
+  as there is no earlier dial to scale from); a stage whose BatchMode login
+  timed out is run again on its own after the overlapping stages returned,
+  where ssh may ask for input.
 - `--on-auth-failure retry` never prompts while stages overlap. A stage that
   fails authentication is retried after every overlapping stage returned:
   one prompt covers all failed stages, which then rerun one at a time with
   the sequential connection behavior.
+- After those reruns, every later stage of the group that returned without
+  error but has pending tasks again runs once more, in order, until nothing
+  is pending or a pass makes no progress: a retried native-small that finds
+  no `hardlink@openssh.com` hands its files to parallel-rsync after
+  parallel-rsync ran.
+- The probe cannot see two weaker cases: a key added with `ssh-add -c`
+  asks for confirmation through the agent's askpass for every login (then
+  once per overlapping login), and a probe that used an existing
+  ControlMaster connection proves nothing once `ControlPersist` expires
+  (later logins then fail under BatchMode, the fail-closed case, and go
+  through the retry above).
+
+**Completion guard.** A run is completed only when every planned task ended
+completed, skipped, or unsupported. A task still pending or running after
+every stage (work that no stage took) fails the run with the count and the
+paths, exit status 1; the run stays resumable and the next resume transfers
+the files. Dry runs complete without transferring and never reach the
+guard.
 
 The probe runs only when at least two new-file stages have work.
 
@@ -134,7 +159,29 @@ slot before its process starts and holds it until the session (or the failed
 dial) has been reaped, so the pools ramp up into whatever the batches leave
 and grow as they finish. Each stage keeps its own `--jobs` limit. Short
 helper calls (`mkdir`, manifest, the probe, the per-file `touch`/`test
--ef`/`find`) are not counted, as before. `connectionPeak` (the plan-time warning)
+-ef`/`find`) are not counted, as before. When native-small may reroute files
+to parallel-rsync (an upload in auto mode with rsync installed) and
+parallel-rsync has no planned work, one slot is still kept for it until
+native-small's routing is decided, so rerouted files start at once instead of
+waiting for native-large's pool, which gives slots back only when it ends.
+
+**Login limit.** The budget counts connections, not logins in progress, and
+servers drop connections when too many are still logging in (sshd's
+`MaxStartups`, 10 by default over all clients; the daemon's TCP handshake
+slots). While stages overlap, one run-wide limit covers every login the group
+starts: both pools' dials (`SFTPConfig.Handshake`), the `mkdir`/manifest and
+per-file helpers, and the rsync batches. It is 4 over ssh (what one pool
+dialed on its own before, leaving 6 of the default 10 for other clients) and,
+over the daemon transport, the bound one pool used before:
+`min(4, MaxPendingHandshake/2)` over TCP (leaving half the server's slots to
+control RPCs and exec channels), 4 over QUIC. rsync's own ssh login cannot be
+observed, so a batch counts as logging in from just before rsync starts
+until its first progress output (which needs the remote side to be running),
+its exit, or 3 s, whichever comes first. A batch whose connection closed
+before the remote side sent a byte (rsync exit 255, "0 bytes received so
+far", not an authentication failure) is started again up to twice, after
+0.5 s and 1 s: with nothing received the remote rsync never ran, so the
+retry is a first attempt with the same options. `connectionPeak` (the plan-time warning)
 and the daemon capacity check use the summed peak of the overlapping stages
 (the daemon check already summed both SFTP pools and the rsync exec channels).
 
@@ -142,7 +189,8 @@ and the daemon capacity check use the summed peak of the overlapping stages
 stage. Running tasks return to pending (native files keep their checkpoints,
 rsync its partial files), the run is saved once as interrupted, and resume
 applies the same rules to what is left. The run-state format is
-unchanged.
+unchanged. Native temps are never orphaned (see
+[Native temp cleanup](#native-temp-cleanup)).
 
 ## Transfer backends
 
@@ -170,6 +218,27 @@ remote helper is required.
 `hardlink@openssh.com` is required for native uploads; POSIX rename is never
 used for publish. Resume validates the checkpoint and temp object, skips
 durable ranges, and fails closed if the identity no longer matches.
+
+#### Native temp cleanup
+
+After the publish the temp is a second name of the final file, recorded only
+in the task's checkpoint (which exists before the temp does):
+
+- A completed task keeps its checkpoint reference until its temp is gone:
+  completion is persisted, then the temp is removed, then the checkpoint is
+  retired. Resume's cleanup pass removes a remaining temp before it clears
+  the reference.
+- A temp removal that finds the run interrupted (the stage's pool ends with
+  the cancelled context) dials one BatchMode session, which cannot prompt,
+  with a context that ignores the cancellation and gives up after 5 s.
+- A resume that restarts a transfer from scratch (no chunk recorded, and the
+  temp missing or not matching the plan, for example because the interrupt
+  came while the temp was being created) first removes the temp the
+  checkpoint names, so the old temp is not orphaned by the new one.
+- Only CatSync's own temp of that task is ever removed: a regular file in
+  the final's directory named `.catsync-tmp-<name>-<24 hex digits>`. The
+  final path and any other name are refused with a warning, and the final is
+  never touched.
 
 #### SFTP session lifecycle
 
@@ -215,8 +284,9 @@ the run's connection budget (see [Stage overlap](#stage-overlap)):
   at once, each with its own BatchMode deadline; the default is 4
   (`DefaultDialConcurrency`). sshd's default `MaxStartups 10:30:100` starts
   dropping new connections at random once 10 are unauthenticated at the same
-  time, counted over all clients; 4 per pool keeps two overlapping pools at
-  8 and leaves room for the per-file ssh helpers and other users, and with
+  time, counted over all clients; 4 per pool (and 4 for a whole overlapping
+  run, see the login limit under [Stage overlap](#stage-overlap)) leaves room
+  for other users, and with
   the default `--streams 4` it brings one file's sessions up in one login
   round trip. On the daemon's TCP transport every session is a TLS handshake
   that holds one of the server's `MaxPendingHandshake` slots (a connection
@@ -246,7 +316,8 @@ the run's connection budget (see [Stage overlap](#stage-overlap)):
   BatchMode inside `Warm`, after a one-line note, so prompts appear one at a
   time and before any file's progress. A BatchMode dial (the probe or a
   background dial) that has not finished after 5 s plus twice the first
-  dial's time is aborted, because OpenSSH under BatchMode still waits,
+  dial's time (15 s for session 0 of a `NoPrompt` pool, which has nothing to
+  scale from) is aborted with `ErrDialTimeout`, because OpenSSH under BatchMode still waits,
   silently, for a FIDO touch: a timed-out probe selects the eager ramp, a
   timed-out background dial stops the ramp. A stage routed to rsync dials
   only the first session (one prompt for a password user). The daemon
@@ -314,8 +385,12 @@ backend, status, checkpoint reference, attempts, and errors.
   task instead of copying it.
 - State writes use temp-file + rename. Batch running-intent is one atomic save;
   cancellation is checked before launch.
-- A completion is persisted before its checkpoint is retired. Crash recovery
-  therefore sees either a live checkpoint reference or a harmless orphan.
+- A completion is persisted before its checkpoint is retired (for native
+  tasks, also before the temp the checkpoint names is removed). Crash
+  recovery therefore sees either a live checkpoint reference or a harmless
+  orphan.
+- A run is completed only when no task is left pending or running (see the
+  completion guard under [Stage overlap](#stage-overlap)).
 - Resume repairs references on already-completed tasks and removes the
   checkpoint directory after a fully successful run.
 

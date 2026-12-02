@@ -167,10 +167,19 @@ This happens automatically when no connection can prompt: always with
 check succeeds (agent, unencrypted key, certificate). While stages overlap,
 every ssh CatSync starts uses BatchMode, and rsync batches plus SFTP sessions
 share `min(--jobs × --streams, 64)` connections (16 with the defaults); each
-stage keeps its own `--jobs` limit. If the check fails, the stages run one
-after another as before and the output says so. Existing files (the
-conservative rsync stage), `sync`'s deleting mirror pass, and verification
-always run after the new-file stages.
+stage keeps its own `--jobs` limit. At most 4 logins are in progress at
+once across the whole run (rsync batches, SFTP sessions, and the short ssh
+commands together; over daemon TCP, at most half of catsyncd's
+`--max-pending-handshakes`, and never more than 4), so the overlap stays below
+sshd's default `MaxStartups` of 10; an rsync batch whose connection the
+server closed before it logged in is started again, up to twice. If the check
+fails, or has not finished after 15 seconds (usually a security key waiting
+for a touch, which BatchMode does not stop), the stages run one after another
+as before and the output says so. Existing files (the conservative rsync
+stage), `sync`'s deleting mirror pass, and verification always run after the
+new-file stages. A run never ends `completed` while a planned file is still
+untransferred: it fails with the file names instead, and `catsync resume`
+transfers them.
 
 The native stage dials its SFTP sessions once and shares them across files:
 at most `min(large files, --jobs) × --streams` sessions, capped at 64. A plan
@@ -245,9 +254,13 @@ opened with `-o BatchMode=yes`, there is no per-stage BatchMode check,
 there are no up-front (prompting) sessions, and the per-file `touch`/`test
 -ef`/`find` commands use BatchMode too. A server that refuses BatchMode SFTP
 logins then fails the stage (with `--on-auth-failure retry`, the stage is
-retried on its own after the others finished, and may prompt then). Each
-SFTP login also waits for a free slot in the run's connection budget before
-it starts.
+retried on its own after the others finished, and may prompt then). The
+first session has the same BatchMode deadline as the others (15 seconds);
+a stage whose BatchMode login timed out, for example on a security key
+waiting for a touch, is run again on its own after the others finished,
+where ssh may ask for input. Each SFTP login also waits for a free slot in
+the run's connection budget and in the run-wide login limit before it
+starts.
 
 ### SSH connection sharing
 
@@ -515,6 +528,9 @@ bypasses SSH authentication.
 | `rsync: unrecognized option '--acls'` on macOS | System rsync is openrsync. Install GNU rsync and put it first in `PATH`. |
 | `sync` refuses to delete | Reconciliation only starts after every transfer stage succeeds. |
 | `stages: ssh may need interactive input (BatchMode probe failed); running transfer stages one after another` | SSH needs a password, passphrase, PIN, or host-key confirmation, so small and large files are copied one stage after the other. Load the key into an agent (or accept the host key once) to let them overlap. |
+| `stages: ssh did not finish a BatchMode login within 15s ...; running transfer stages one after another` | Most likely a security key waiting for a touch (BatchMode does not stop that wait), or a very slow host. The stages run one after another, where ssh can ask. Use an agent or `ControlMaster` to let them overlap. |
+| `... task(s) were never transferred by any stage ...; run 'catsync resume'` | Some planned files were handed to a stage after it had run. The run failed instead of reporting completion; `catsync resume` transfers them. |
+| `parallel-rsync: the connection was closed before rsync logged in ...; starting the batch again` | The server dropped a login (for example sshd `MaxStartups`). The batch is retried up to twice; raise `MaxStartups` or lower `--jobs` if it keeps happening. |
 | `corrupt run state ... unknown field "transport"` | An older `catsync` in `PATH` is reading newer state. Check `command -v catsync` / `catsync version`; upgrade all clients sharing the state dir. |
 | `sshd` or `sftp-server` missing | Fix the remote OpenSSH setup; CatSync never installs system tools. |
 | Daemon handoff did not detach | Remote lacks `setsid`, or the server is older. The warning explains the fallback. |
