@@ -18,6 +18,11 @@ import (
 	"github.com/dotfrankruan/CatSync/internal/daemon/protocol"
 )
 
+// httpServerIdleTimeout closes keep-alive RPC connections that carry no
+// request for this long. The client retires idle connections sooner
+// (rpcIdleConnTimeout) so it rarely sends on a connection being closed.
+const httpServerIdleTimeout = 60 * time.Second
+
 // ServerConfig is one one-shot server invocation.
 type ServerConfig struct {
 	// Listen is the TCP listen address, for example ":43411" or
@@ -325,7 +330,9 @@ func Serve(ctx context.Context, cfg ServerConfig) int {
 	defer cancel()
 	srv := &server{
 		cfg: cfg, ctx: serverCtx, cancel: cancel,
-		tlsConfig:   serverTLSConfig(serverPair, clientCert, protos),
+		// One Config per run: its auto-generated ticket keys are this
+		// process's alone, so tickets never cross catsyncd instances.
+		tlsConfig:   resumableServerTLSConfig(serverPair, clientCert, protos),
 		listener:    listener,
 		transport:   cfg.Transport,
 		quicLn:      quicLn,
@@ -349,7 +356,7 @@ func Serve(ctx context.Context, cfg ServerConfig) int {
 		srv.http = &http.Server{
 			Handler:           srv.httpHandler(),
 			ReadHeaderTimeout: 10 * time.Second,
-			IdleTimeout:       60 * time.Second,
+			IdleTimeout:       httpServerIdleTimeout,
 		}
 		go func() {
 			if err := srv.http.Serve(srv.httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {

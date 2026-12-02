@@ -219,7 +219,14 @@ func verifyPinCallback(expected [32]byte, code string) func(tls.ConnectionState)
 }
 
 // serverTLSConfig builds the server-side mTLS configuration pinned to the
-// client certificate exchanged during bootstrap.
+// client certificate exchanged during bootstrap. Session tickets are off;
+// the QUIC listener uses this as is (one connection per run, no 0-RTT). The
+// TCP listener opts into resumption through resumableServerTLSConfig.
+//
+// Pinning is enforced in VerifyConnection, never in VerifyPeerCertificate.
+// crypto/tls calls VerifyPeerCertificate only when a certificate message is
+// processed, so it is skipped on a resumed handshake; VerifyConnection runs
+// on every handshake, resumed or not (see resumableServerTLSConfig).
 func serverTLSConfig(server *certPair, clientCert *x509.Certificate, protos []string) *tls.Config {
 	return &tls.Config{
 		MinVersion:             tls.VersionTLS13,
@@ -233,8 +240,70 @@ func serverTLSConfig(server *certPair, clientCert *x509.Certificate, protos []st
 	}
 }
 
+// resumableServerTLSConfig is serverTLSConfig with TLS 1.3 PSK session
+// resumption enabled, for the TCP data plane where every SFTP stream, exec
+// channel, and RPC connection is its own TLS connection. Resumption skips the
+// certificate messages and both signatures; it does not save a round trip
+// (TLS 1.3 full and PSK handshakes are both 1-RTT and 0-RTT stays off).
+//
+// Security analysis (verified against crypto/tls in Go 1.26):
+//
+//   - Client identity. A PSK handshake does not resend the client
+//     certificate. The server restores the certificate chain stored in the
+//     ticket (checkForResumption sets c.peerCertificates and
+//     c.verifiedChains from the SessionState) and, before accepting the
+//     ticket, re-checks it against this Config: ClientAuth requires a
+//     certificate, the leaf must not be past NotAfter, and the stored chain
+//     must still verify against ClientCAs with ClientAuth EKU. Then
+//     readClientCertificate calls VerifyConnection even though
+//     requestClientCert() is false for PSK, so the exact DER pin check below
+//     still sees the original leaf. A ticket can only ever contain the pinned
+//     client certificate, because only that certificate completes a full
+//     handshake against this Config.
+//   - Proof of possession. Accepting a ticket requires a valid PSK binder,
+//     an HMAC keyed by the resumption secret from the original
+//     authenticated handshake. A copied ticket without that secret fails
+//     with "invalid PSK binder". The secret lives only in the client's
+//     in-memory session cache for this run, next to the private key.
+//   - Ticket keys. No SessionTicketKey or SetSessionTicketKeys is used, so
+//     crypto/tls generates random 32-byte keys from crypto/rand on first use,
+//     keeps them in this Config's memory only, and rotates them daily. They
+//     are never written anywhere. Every catsyncd run builds a new Config, so
+//     a ticket from another run or another catsyncd process does not decrypt
+//     and the handshake falls back to a full, pinned handshake.
+//   - Lifetime. Tickets are bounded by the one-shot process lifetime, by
+//     maxSessionTicketLifetime (7 days), and by the client leaf NotAfter
+//     (the run's certificate TTL) on the server and the server leaf NotAfter
+//     on the client.
+//   - 0-RTT. crypto/tls only offers or accepts early data for QUIC
+//     (session.EarlyData requires c.quic != nil); TLS over TCP never sends
+//     or accepts 0-RTT data, so there is no replayable early data.
+//   - Forward secrecy. The Go client offers only psk_dhe_ke, so every
+//     resumed connection still runs a fresh ECDHE exchange.
+func resumableServerTLSConfig(server *certPair, clientCert *x509.Certificate, protos []string) *tls.Config {
+	cfg := serverTLSConfig(server, clientCert, protos)
+	cfg.SessionTicketsDisabled = false
+	return cfg
+}
+
+// clientSessionCacheSize bounds the per-run client session cache. Every
+// data connection uses the same ServerName, so in practice one entry is used.
+const clientSessionCacheSize = 4
+
+// newClientSessionCache returns a TLS 1.3 session cache for one Client. It
+// is in memory only, shared by that Client's TCP dials (HTTP, SFTP, exec)
+// and never by another Client, so a run can only resume sessions it
+// authenticated itself. On resumption the client still runs VerifyConnection
+// (readServerCertificate calls it when usingPSK), and loadSession refuses
+// cached sessions whose server leaf has expired or whose stored chain no
+// longer verifies against RootCAs, so the server pin is enforced as well.
+func newClientSessionCache() tls.ClientSessionCache {
+	return tls.NewLRUClientSessionCache(clientSessionCacheSize)
+}
+
 // clientTLSConfig builds the client-side mTLS configuration pinned to the
-// server certificate received during bootstrap.
+// server certificate received during bootstrap. It has no session cache;
+// the TCP client installs a per-run cache with newClientSessionCache.
 func clientTLSConfig(client *certPair, serverCert *x509.Certificate, protos []string) *tls.Config {
 	return &tls.Config{
 		MinVersion:         tls.VersionTLS13,

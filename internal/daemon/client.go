@@ -410,6 +410,15 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) (*Client, error) {
 	httpTLS := clientTLSConfig(clientPair, serverCert, []string{protocol.ALPNHTTP})
 	sftpTLS := clientTLSConfig(clientPair, serverCert, []string{protocol.ALPNSFTP})
 	execTLS := clientTLSConfig(clientPair, serverCert, []string{protocol.ALPNExec})
+	// One session cache for this run's TCP data plane. All three configs
+	// use the same ServerName (the cache key), so a ticket earned on any
+	// pinned connection resumes the next HTTP, SFTP, or exec dial. ALPN is
+	// negotiated fresh on every handshake. See resumableServerTLSConfig for
+	// the security analysis.
+	sessionCache := newClientSessionCache()
+	httpTLS.ClientSessionCache = sessionCache
+	sftpTLS.ClientSessionCache = sessionCache
+	execTLS.ClientSessionCache = sessionCache
 	if err := c.writer.send(&readyAckMsg{
 		Type: msgReadyAck, Protocol: protocol.Version, SessionID: ready.SessionID,
 		ServerNonce: hello.ServerNonce, ClientNonce: clientNonce,
@@ -450,7 +459,9 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) (*Client, error) {
 			qcfg.Tracer = tracer
 		}
 		dialCtx, cancel := context.WithTimeout(ctx, cfg.HandshakeTimeout)
+		dialStart := time.Now()
 		qc, derr := quic.DialAddr(dialCtx, dialAddr, qTLS, qcfg)
+		timing.dataDial("quic", dialChannelQUIC, time.Since(dialStart), false, derr)
 		cancel()
 		if derr != nil {
 			return fail(derr)
@@ -468,12 +479,9 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) (*Client, error) {
 		}
 		return c, nil
 	}
-	c.http = &http.Client{Transport: &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-			return dialTLS(dctx, dialAddr, httpTLS, protocol.ALPNHTTP)
-		},
-	}}
+	c.http = newRPCHTTPClient(func(dctx context.Context) (net.Conn, error) {
+		return c.dialData(dctx, httpTLS, protocol.ALPNHTTP)
+	})
 	// After ACTIVE (never earlier) prove one pinned data connection works
 	// before any RPC or write is attempted. With ssh forwarding the local
 	// forward may need a moment after active_ack, so retry within the
@@ -483,7 +491,7 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) (*Client, error) {
 	var derr error
 	for {
 		attemptCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		conn, derr = dialTLS(attemptCtx, dialAddr, httpTLS, protocol.ALPNHTTP)
+		conn, derr = c.dialData(attemptCtx, httpTLS, protocol.ALPNHTTP)
 		cancel()
 		if derr == nil || time.Now().After(deadline) {
 			break
@@ -696,6 +704,87 @@ func (c *Client) startBackground(cfg BootstrapConfig) {
 	}()
 }
 
+const (
+	// rpcIdleConnTimeout is how long the client keeps an idle pinned RPC
+	// connection. It is half the server's HTTP idle timeout, so in the
+	// default configuration the client always retires a connection before
+	// the server would close it under a request.
+	rpcIdleConnTimeout = httpServerIdleTimeout / 2
+	// rpcMaxIdleConns bounds idle pinned RPC connections per run. Bursts of
+	// concurrent RPCs beyond this still work; the extra connections close
+	// after their response.
+	rpcMaxIdleConns = 8
+)
+
+// newRPCHTTPClient builds the HTTP/1.1 RPC client for the TCP data plane.
+//
+// Keep-alive is enabled: control RPCs reuse an already pinned and
+// authenticated connection instead of paying TCP + TLS per call. It is safe
+// with the server lifecycle because:
+//   - rpcActive counts handlers, not connections, so an idle keep-alive
+//     connection never delays DRAINING or bye_ack; DRAINING closes the HTTP
+//     server and every tracked connection, idle ones included.
+//   - Liveness ("control channel silent") is driven by SSH pings or, after
+//     handoff, by the heartbeat RPC handler, never by connection activity,
+//     so a reused connection cannot keep a dead session alive.
+//   - Idle connections still count toward MaxConns and are closed by the
+//     server's idle monitor and HTTP idle timeout; the client retires them
+//     first (rpcIdleConnTimeout) and closes them in cleanup.
+//
+// The one new failure mode is the keep-alive race: the server closes an idle
+// connection while the client is writing a request on it. net/http retries
+// that only for replayable requests, so post and streamNDJSON mark every
+// RPC idempotent (see markIdempotent). Retries happen only on a reused
+// connection that failed before the first response byte.
+func newRPCHTTPClient(dial func(context.Context) (net.Conn, error)) *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return dial(dctx)
+		},
+		MaxIdleConns:        rpcMaxIdleConns,
+		MaxIdleConnsPerHost: rpcMaxIdleConns,
+		IdleConnTimeout:     rpcIdleConnTimeout,
+	}}
+}
+
+// markIdempotent lets net/http replay a request whose reused keep-alive
+// connection was closed by the server before any response byte arrived.
+// The zero-length header value is never sent on the wire (net/http
+// Transport documentation), so the protocol is unchanged. Every daemon RPC
+// is safe to replay: manifest, hash, stat, and samefile are read-only;
+// mkdir uses MkdirAll; metadata sets absolute values; handoff is
+// explicitly idempotent; heartbeat only refreshes liveness; a repeated bye
+// finds shutdown already queued.
+func markIdempotent(req *http.Request) {
+	req.Header["Idempotency-Key"] = nil
+}
+
+// dialData opens one pinned TCP data connection through dialTLS and records
+// a data_dial timing event with its duration and whether TLS resumed.
+func (c *Client) dialData(ctx context.Context, cfg *tls.Config, alpn string) (net.Conn, error) {
+	start := time.Now()
+	conn, err := dialTLS(ctx, c.dialAddr, cfg, alpn)
+	resumed := false
+	if tc, ok := conn.(*tls.Conn); ok && err == nil {
+		resumed = tc.ConnectionState().DidResume
+	}
+	c.timing.dataDial("tcp", alpnChannel(alpn), time.Since(start), resumed, err)
+	return conn, err
+}
+
+// alpnChannel maps an ALPN to its timing channel label.
+func alpnChannel(alpn string) string {
+	switch alpn {
+	case protocol.ALPNHTTP:
+		return dialChannelHTTP
+	case protocol.ALPNSFTP:
+		return dialChannelSFTP
+	case protocol.ALPNExec:
+		return dialChannelExec
+	}
+	return alpn
+}
+
 // dialTLS opens one pinned mTLS connection and checks ALPN.
 func dialTLS(ctx context.Context, addr string, cfg *tls.Config, want string) (net.Conn, error) {
 	d := &net.Dialer{}
@@ -847,6 +936,7 @@ func (c *Client) post(ctx context.Context, path string, req, out any) error {
 		return protocol.NewError(protocol.CodeInternal, "build request: %v", err)
 	}
 	hreq.Header.Set("Content-Type", "application/json")
+	markIdempotent(hreq)
 	resp, err := c.http.Do(hreq)
 	if err != nil {
 		return protocol.NewError(protocol.CodeControlChannelLost, "rpc %s: %v", path, err)
@@ -894,6 +984,7 @@ func (c *Client) streamNDJSON(ctx context.Context, path string, req any, onRecor
 		return 0, protocol.NewError(protocol.CodeInternal, "build request: %v", err)
 	}
 	hreq.Header.Set("Content-Type", "application/json")
+	markIdempotent(hreq)
 	resp, err := c.http.Do(hreq)
 	if err != nil {
 		return 0, protocol.NewError(protocol.CodeControlChannelLost, "rpc %s: %v", path, err)
@@ -1108,12 +1199,18 @@ func (c *Client) SameFile(ctx context.Context, a, b string) (bool, error) {
 	return out.Same, nil
 }
 
-// DialSFTP opens one SFTP data connection with the negotiated sftp ALPN.
-// DialSFTP opens one independent SFTP data stream. TCP uses a fresh pinned
-// TLS connection; QUIC opens a stream on the single run connection.
+// DialSFTP opens one independent SFTP data stream with the sftp ALPN. TCP
+// uses a new pinned TLS connection, resuming this run's TLS session when the
+// server issued a ticket; QUIC opens a stream on the single run connection.
 func (c *Client) DialSFTP(ctx context.Context) (io.ReadWriteCloser, error) {
 	if c.transport == "quic" {
-		return c.openQUICStream(ctx, protocol.StreamSFTP)
+		start := time.Now()
+		st, err := c.openQUICStream(ctx, protocol.StreamSFTP)
+		c.timing.dataDial("quic", dialChannelSFTP, time.Since(start), false, err)
+		if err != nil {
+			return nil, err
+		}
+		return st, nil
 	}
-	return dialTLS(ctx, c.dialAddr, c.sftpTLS, protocol.ALPNSFTP)
+	return c.dialData(ctx, c.sftpTLS, protocol.ALPNSFTP)
 }

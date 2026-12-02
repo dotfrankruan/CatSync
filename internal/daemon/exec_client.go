@@ -53,7 +53,7 @@ func (c *Client) Exec(ctx context.Context, program string, args []string) (*Exec
 	if c.execTLS == nil {
 		return nil, protocol.NewError(protocol.CodeFeatureUnavailable, "exec is not available")
 	}
-	conn, err := dialTLS(ctx, c.dialAddr, c.execTLS, protocol.ALPNExec)
+	conn, err := c.dialData(ctx, c.execTLS, protocol.ALPNExec)
 	if err != nil {
 		return nil, err
 	}
