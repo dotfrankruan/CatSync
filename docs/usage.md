@@ -68,6 +68,7 @@ side must be remote.
 | `catsync resume [RUN_ID]` | Resumes the named or latest resumable run. |
 | `catsync status [RUN_ID]` | Prints run state without changing it. |
 | `catsync version` | Prints the version. |
+| `catsync completion bash\|zsh\|fish` | Prints a shell completion script. |
 
 ### `plan`
 
@@ -110,6 +111,16 @@ catsync status RUN_ID --verbose
 
 Run state lives under `--state-dir` (default:
 `$XDG_STATE_HOME/catsync` or `~/.local/state/catsync`).
+
+### Shell completion
+
+```bash
+source <(catsync completion bash)
+catsync completion zsh > "${fpath[1]}/_catsync"
+catsync completion fish > ~/.config/fish/completions/catsync.fish
+```
+
+Completions list commands and flags, generated from the real flag set.
 
 ## Paths and sources
 
