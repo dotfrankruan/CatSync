@@ -66,19 +66,36 @@ func (h *httpRPCWriter) Flush() {
 
 func (h *httpRPCWriter) Abort(err error) { writeError(h.w, err) }
 
+// httpRoute is one registered TCP RPC route.
+type httpRoute struct {
+	path    string
+	handler http.HandlerFunc
+}
+
+// httpRoutes lists every TCP RPC route. Each path also needs an explicit
+// replay decision in rpcReplayPolicy (rpc_replay.go); a test fails when a
+// route has none.
+func (s *server) httpRoutes() []httpRoute {
+	return []httpRoute{
+		{"/v1/manifest", s.handleManifestHTTP},
+		{"/v1/mkdir", s.handleMkdirHTTP},
+		{"/v1/metadata", s.handleMetadataHTTP},
+		{"/v1/hash", s.handleHashHTTP},
+		{"/v1/stat", s.handleStatHTTP},
+		{"/v1/samefile", s.handleSameFileHTTP},
+		{"/v1/handoff", s.handleHandoffHTTP},
+		{"/v1/heartbeat", s.handleHeartbeatHTTP},
+		{"/v1/bye", s.handleByeHTTP},
+	}
+}
+
 // httpHandler builds the mTLS RPC surface. The counter middleware tracks
 // in-flight RPC handlers; it never wraps data connections.
 func (s *server) httpHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/manifest", s.handleManifestHTTP)
-	mux.HandleFunc("/v1/mkdir", s.handleMkdirHTTP)
-	mux.HandleFunc("/v1/metadata", s.handleMetadataHTTP)
-	mux.HandleFunc("/v1/hash", s.handleHashHTTP)
-	mux.HandleFunc("/v1/stat", s.handleStatHTTP)
-	mux.HandleFunc("/v1/samefile", s.handleSameFileHTTP)
-	mux.HandleFunc("/v1/handoff", s.handleHandoffHTTP)
-	mux.HandleFunc("/v1/heartbeat", s.handleHeartbeatHTTP)
-	mux.HandleFunc("/v1/bye", s.handleByeHTTP)
+	for _, r := range s.httpRoutes() {
+		mux.HandleFunc(r.path, r.handler)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.counters.rpcActive.Add(1)
 		defer s.counters.rpcActive.Add(-1)

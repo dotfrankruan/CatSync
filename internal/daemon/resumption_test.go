@@ -418,7 +418,7 @@ func BenchmarkPinnedDial(b *testing.B) {
 }
 
 // The keep-alive race: the server drops a reused connection after reading a
-// request and before answering. Because every RPC is marked idempotent,
+// request and before answering. Stat is replayable (rpcReplayPolicy), so
 // net/http replays it on a fresh connection instead of failing the call
 // (which, for the detached heartbeat, would cancel the run).
 func TestRPCReplaysOnStaleKeepAliveConnection(t *testing.T) {

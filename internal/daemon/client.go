@@ -731,11 +731,13 @@ const (
 //     server's idle monitor and HTTP idle timeout; the client retires them
 //     first (rpcIdleConnTimeout) and closes them in cleanup.
 //
-// The one new failure mode is the keep-alive race: the server closes an idle
-// connection while the client is writing a request on it. net/http retries
-// that only for replayable requests, so post and streamNDJSON mark every
-// RPC idempotent (see markIdempotent). Retries happen only on a reused
-// connection that failed before the first response byte.
+// The new failure mode is the keep-alive race: the server closes an idle
+// connection while the client sends a request on it. net/http then retries
+// on a fresh connection only when the request is replayable, which can
+// happen after the whole request was written, so the handler may already
+// have run once. markReplayable therefore marks only the routes
+// rpcReplayPolicy allows; any other route fails with CONTROL_CHANNEL_LOST
+// when the race hits.
 func newRPCHTTPClient(dial func(context.Context) (net.Conn, error)) *http.Client {
 	return &http.Client{Transport: &http.Transport{
 		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
@@ -745,18 +747,6 @@ func newRPCHTTPClient(dial func(context.Context) (net.Conn, error)) *http.Client
 		MaxIdleConnsPerHost: rpcMaxIdleConns,
 		IdleConnTimeout:     rpcIdleConnTimeout,
 	}}
-}
-
-// markIdempotent lets net/http replay a request whose reused keep-alive
-// connection was closed by the server before any response byte arrived.
-// The zero-length header value is never sent on the wire (net/http
-// Transport documentation), so the protocol is unchanged. Every daemon RPC
-// is safe to replay: manifest, hash, stat, and samefile are read-only;
-// mkdir uses MkdirAll; metadata sets absolute values; handoff is
-// explicitly idempotent; heartbeat only refreshes liveness; a repeated bye
-// finds shutdown already queued.
-func markIdempotent(req *http.Request) {
-	req.Header["Idempotency-Key"] = nil
 }
 
 // dialData opens one pinned TCP data connection through dialTLS and records
@@ -936,7 +926,7 @@ func (c *Client) post(ctx context.Context, path string, req, out any) error {
 		return protocol.NewError(protocol.CodeInternal, "build request: %v", err)
 	}
 	hreq.Header.Set("Content-Type", "application/json")
-	markIdempotent(hreq)
+	markReplayable(hreq, path)
 	resp, err := c.http.Do(hreq)
 	if err != nil {
 		return protocol.NewError(protocol.CodeControlChannelLost, "rpc %s: %v", path, err)
@@ -984,7 +974,7 @@ func (c *Client) streamNDJSON(ctx context.Context, path string, req any, onRecor
 		return 0, protocol.NewError(protocol.CodeInternal, "build request: %v", err)
 	}
 	hreq.Header.Set("Content-Type", "application/json")
-	markIdempotent(hreq)
+	markReplayable(hreq, path)
 	resp, err := c.http.Do(hreq)
 	if err != nil {
 		return 0, protocol.NewError(protocol.CodeControlChannelLost, "rpc %s: %v", path, err)
