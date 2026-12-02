@@ -74,11 +74,16 @@ type SSH struct {
 	// CatSync constants; ValidateTransport rejects tokens rsync's
 	// whitespace splitting could not carry.
 	Options []string
+	// BatchMode appends "-o BatchMode=yes" after Options, so ssh fails
+	// instead of asking for a password, passphrase, PIN, or host-key
+	// confirmation. The executor sets it only while transfer stages
+	// overlap.
+	BatchMode bool
 }
 
 // RsyncTransport renders the rsync -e (remote shell) value: the transport
 // program ("ssh" by default), " -6" when IPv6 is requested, " -p N" for an
-// explicit port, then Options. The value
+// explicit port, then Options and " -o BatchMode=yes" when set. The value
 // is a fixed token sequence chosen by CatSync, never file or destination
 // data; Program is vetted by ValidateTransport so rsync's whitespace
 // splitting of the transport command cannot be influenced by operands.
@@ -96,6 +101,9 @@ func (s SSH) RsyncTransport() string {
 	}
 	if len(s.Options) > 0 {
 		transport += " " + strings.Join(s.Options, " ")
+	}
+	if s.BatchMode {
+		transport += " -o BatchMode=yes"
 	}
 	return transport
 }

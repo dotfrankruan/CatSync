@@ -21,6 +21,13 @@ func TestRsyncTransport(t *testing.T) {
 	if got, want := (SSH{IPv6: true, Port: 2222, Options: optOut}).RsyncTransport(), "ssh -6 -p 2222 -o ControlMaster=no -o ControlPath=none"; got != want {
 		t.Errorf("transport with options = %q, want %q", got, want)
 	}
+	if got := (SSH{Port: 2222, BatchMode: true}).RsyncTransport(); got != "ssh -p 2222 -o BatchMode=yes" {
+		t.Errorf("BatchMode transport = %q, want ssh -p 2222 -o BatchMode=yes", got)
+	}
+	// Overlap with --ssh-mux auto: the opt-out stays and BatchMode follows it.
+	if got, want := (SSH{Port: 2222, Options: optOut, BatchMode: true}).RsyncTransport(), "ssh -p 2222 -o ControlMaster=no -o ControlPath=none -o BatchMode=yes"; got != want {
+		t.Errorf("transport with options and BatchMode = %q, want %q", got, want)
+	}
 }
 
 func TestValidateDestination(t *testing.T) {

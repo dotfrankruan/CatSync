@@ -116,6 +116,8 @@ type poolSession struct {
 	users  int                // leases currently assigned this session
 	dead   bool               // lost or shut down: never handed out again
 	lost   bool               // ended on its own; its teardown error is not the pool's
+	// release returns the session's SFTPConfig.Admit slot; nil without Admit.
+	release func()
 
 	closeOnce sync.Once
 	closeErr  error
@@ -126,6 +128,9 @@ func (s *poolSession) shutdown() error {
 	s.closeOnce.Do(func() {
 		s.closeErr = s.sess.close()
 		s.cancel()
+		if s.release != nil {
+			s.release()
+		}
 	})
 	return s.closeErr
 }
@@ -166,6 +171,11 @@ func (s *poolSession) shutdown() error {
 //     still waits for a security-key touch, without printing anything, so
 //     this bounds that wait: a timed-out probe selects the eager ramp, and a
 //     timed-out background dial stops the ramp.
+//   - With SFTPConfig.NoPrompt the caller has already proven that ssh needs
+//     no input: there is no probe, every dial (session 0, fresh attempts,
+//     and the ramp) uses BatchMode, and the pool is in background mode from
+//     construction, so it can never select the eager ramp and Warm never
+//     dials a session that may prompt.
 //
 // Background dials never print ssh's stderr; their failures are reported
 // through SFTPConfig.OnEvent with the captured stderr in the error.
@@ -178,8 +188,20 @@ func (s *poolSession) shutdown() error {
 // (index, slot, size budget) under the pool lock and settled under it: its
 // slot is freed in the same critical section in which its session joins,
 // so the ramp can never start a dial that would take the pool over size.
-// A per-dial admission hook (a global connection budget) belongs between
-// reservation and dial (see runDial).
+//
+// # Admission
+//
+// With SFTPConfig.Admit, every dial (session 0, the probe, eager and
+// background ramp dials, replacements) first waits for a slot in a
+// caller-wide connection budget, after its pool reservation and before its
+// process starts (see runDial). The slot belongs to the session from then
+// on and is returned exactly once: when a failed or aborted dial has been
+// reaped, or when the session is shut down (lost, Close, or a dial that
+// completed during Close). A dial waiting for admission is counted against
+// the pool size and DialConcurrency like a dial in flight, is not timed by
+// the BatchMode deadline, emits no events, and is aborted by Close and
+// cancellation; a ramp dial waiting for a slot does not hold up files that
+// already run on the sessions the pool has.
 //
 // # Distribution
 //
@@ -250,7 +272,10 @@ type SessionPool struct {
 	// being torn down. Sessions are counted against size from the moment
 	// their dial is reserved until they are reaped: live + inFlight +
 	// reaping never exceeds size.
-	inFlight    int
+	inFlight int
+	// admitting counts the dials in inFlight that are still waiting for
+	// SFTPConfig.Admit: they hold a pool reservation but no connection.
+	admitting   int
 	dialCancels map[int]context.CancelFunc
 	reaping     int
 	// dialLimit bounds concurrent background ramp dials (DialConcurrency).
@@ -284,7 +309,9 @@ type SessionPool struct {
 
 // PoolStats summarizes a pool's lifetime, for tests and diagnostics.
 type PoolStats struct {
-	// Started counts dial attempts (successful or not).
+	// Started counts dial attempts (successful or not); with
+	// SFTPConfig.Admit, only dials that were admitted (or whose admission
+	// failed while the pool was open).
 	Started int
 	// Established counts sessions whose handshake succeeded.
 	Established int
@@ -292,7 +319,8 @@ type PoolStats struct {
 	Failed, Lost int
 	// Live is the number of sessions currently usable, Peak the largest
 	// number of sessions ever held at once (including dials in flight and
-	// lost sessions still being reaped).
+	// lost sessions still being reaped, but not dials still waiting for
+	// SFTPConfig.Admit, which have no process).
 	Live, Peak int
 }
 
@@ -323,6 +351,11 @@ func NewSessionPool(ctx context.Context, cfg SFTPConfig, size int) (*SessionPool
 		start: time.Now(), changed: make(chan struct{}),
 		leases: map[*Lease]struct{}{}, failedGen: -1,
 		dialCancels: map[int]context.CancelFunc{}, dialLimit: min(limit, size),
+	}
+	if cfg.NoPrompt {
+		// The caller proved that no dial can need input: skip the probe,
+		// dial even the first session with BatchMode, and ramp behind it.
+		p.mode = rampBackground
 	}
 	// Cancellation watcher: close every read end so in-flight SFTP calls on
 	// a Dial transport (whose connection is not bound to the context)
@@ -365,8 +398,10 @@ func (p *SessionPool) heldLocked() int {
 	return len(p.live) + p.inFlight + p.reaping
 }
 
+// notePeakLocked records the connection peak: held sessions, except dials
+// still waiting for admission, which have no process yet.
 func (p *SessionPool) notePeakLocked() {
-	if n := p.heldLocked(); n > p.stats.Peak {
+	if n := p.heldLocked() - p.admitting; n > p.stats.Peak {
 		p.stats.Peak = n
 	}
 }
@@ -536,6 +571,12 @@ type dialKind struct {
 	probe      bool // the BatchMode probe
 }
 
+// event returns the dial's SessionEvent template for session idx; ssh
+// reports whether the pool dials system ssh (BatchMode applies).
+func (k dialKind) event(idx int, ssh bool) SessionEvent {
+	return SessionEvent{Session: idx, Ramp: k.ramp, Background: k.background, Probe: k.probe, BatchMode: k.batch && ssh}
+}
+
 // dialSlot is one reserved dial: its session index and the process
 // context, a child of the pool context that is cancelled only after the
 // session is torn down (or by Close, cancellation, or the BatchMode
@@ -555,11 +596,16 @@ func (p *SessionPool) reserveDialLocked() *dialSlot {
 	}
 	idx := p.next
 	p.next++
-	p.stats.Started++
 	dctx, cancel := context.WithCancel(p.ctx)
 	p.dialCancels[idx] = cancel
 	p.inFlight++
-	p.notePeakLocked()
+	if p.cfg.Admit != nil {
+		// Started and Peak count the dial once it is admitted.
+		p.admitting++
+	} else {
+		p.stats.Started++
+		p.notePeakLocked()
+	}
 	return &dialSlot{idx: idx, ctx: dctx, cancel: cancel}
 }
 
@@ -583,12 +629,77 @@ func (p *SessionPool) dialSequential(k dialKind) (*poolSession, error) {
 // runDial establishes the session of a reserved slot. It does not touch the
 // pool's session accounting; the caller must settle the slot.
 func (p *SessionPool) runDial(slot *dialSlot, k dialKind) (*poolSession, error) {
-	// A per-dial admission hook (a global connection budget across pools)
-	// belongs here: after the slot is reserved, so the pool's own bounds
-	// already hold while it waits, and before the event and the BatchMode
-	// deadline, so waiting for admission is neither timed nor reported as
-	// dialing. Close and cancellation reach it through slot.ctx.
-	ev := SessionEvent{Session: slot.idx, Ramp: k.ramp, Background: k.background, Probe: k.probe, BatchMode: k.batch && p.argv != nil}
+	// Admission into the caller-wide connection budget: after the slot is
+	// reserved, so the pool's own bounds already hold while it waits, and
+	// before the event and the BatchMode deadline, so waiting for admission
+	// is neither timed nor reported as dialing. Close and cancellation reach
+	// it through slot.ctx.
+	release, err := p.admit(slot, k)
+	if err != nil {
+		slot.cancel()
+		return nil, err
+	}
+	s, err := p.runAdmitted(slot, k)
+	if err != nil {
+		// The failed dial's process has been reaped (startSessionQuiet
+		// waits for it, and a timed-out session is closed): its slot is
+		// free again.
+		release()
+		return nil, err
+	}
+	// From here the slot belongs to the session; shutdown returns it.
+	s.release = release
+	return s, nil
+}
+
+// admit waits for SFTPConfig.Admit, when set, on behalf of one reserved
+// dial. It returns a release that is safe to call exactly once (a no-op
+// without Admit). A wait that ends because the pool is closing reports
+// ErrSessionPoolClosed and no event; any other admission failure counts as
+// a failed dial.
+func (p *SessionPool) admit(slot *dialSlot, k dialKind) (func(), error) {
+	if p.cfg.Admit == nil {
+		return func() {}, nil
+	}
+	release, err := p.cfg.Admit(slot.ctx)
+	p.mu.Lock()
+	p.admitting--
+	if err == nil {
+		if release == nil {
+			release = func() {}
+		}
+		if slot.ctx.Err() == nil {
+			p.stats.Started++
+			p.notePeakLocked()
+			p.mu.Unlock()
+			return release, nil
+		}
+		// Admitted just as Close or cancellation aborted the dial: hand
+		// the slot straight back.
+		p.mu.Unlock()
+		release()
+		p.mu.Lock()
+		err = slot.ctx.Err()
+	}
+	stopping := p.closed || p.ctx.Err() != nil
+	if !stopping {
+		p.stats.Started++
+		p.stats.Failed++
+	}
+	p.mu.Unlock()
+	if stopping {
+		return nil, fmt.Errorf("multistream: sftp session %d: %w", slot.idx, ErrSessionPoolClosed)
+	}
+	err = fmt.Errorf("multistream: sftp session %d: connection budget: %w", slot.idx, err)
+	ev := k.event(slot.idx, p.argv != nil)
+	ev.Kind, ev.Err = EventDialFailed, err
+	p.cfg.emit(p.start, ev)
+	return nil, err
+}
+
+// runAdmitted dials the session of an admitted slot.
+func (p *SessionPool) runAdmitted(slot *dialSlot, k dialKind) (*poolSession, error) {
+	ev := k.event(slot.idx, p.argv != nil)
 	ev.Kind = EventDialStart
 	p.cfg.emit(p.start, ev)
 	argv := p.argv
@@ -818,6 +929,10 @@ func (p *SessionPool) dialer(gen int, fresh bool) {
 func (p *SessionPool) decideMode() rampMode {
 	mode := rampEager
 	switch {
+	case p.cfg.NoPrompt:
+		// Not reached: NewSessionPool already selected background mode.
+		// Kept so that no code path can make a NoPrompt pool eager.
+		mode = rampBackground
 	case p.argv == nil:
 		// The daemon transport never prompts.
 		mode = rampBackground

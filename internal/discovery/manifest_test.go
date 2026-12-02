@@ -528,3 +528,18 @@ func TestEnsureDirCommand(t *testing.T) {
 		t.Error("relative ensure-dir path accepted")
 	}
 }
+
+func TestNoPromptProbeCommand(t *testing.T) {
+	dest := target.Destination{User: "u", Host: "h", Path: "/data"}
+	argv, err := NoPromptProbeCommandProgPort("ssh", dest, true, 2222)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"ssh", "-o", "BatchMode=yes", "-6", "-p", "2222", "u@h", NoPromptProbeCommand}
+	if fmt.Sprint(argv) != fmt.Sprint(want) {
+		t.Errorf("argv = %q, want %q", argv, want)
+	}
+	if _, err := NoPromptProbeCommandProgPort("ssh", target.Destination{Host: "h", Path: "rel"}, false, 0); err == nil {
+		t.Error("relative destination path accepted")
+	}
+}

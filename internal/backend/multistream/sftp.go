@@ -87,6 +87,20 @@ type SFTPConfig struct {
 	// applies to the first session, the BatchMode probe, or the eager
 	// (prompting) ramp, which are always sequential.
 	DialConcurrency int
+	// NoPrompt tells a SessionPool that the caller has already proven the
+	// ssh configuration authenticates without input and that other
+	// connections may be drawing output: every session, including the
+	// first, is dialed with BatchMode and ramps up in the background. It
+	// has no effect on the Dial transport, which never prompts.
+	NoPrompt bool
+	// Admit, when set, is called by a SessionPool before every dial
+	// (session 0, the BatchMode probe, eager and concurrent background ramp
+	// dials, replacements) and must block until the session may count
+	// against a caller-wide connection budget, or fail when ctx ends (Close
+	// and cancellation end it). It may be called from several goroutines at
+	// once. The returned release is called exactly once: after a failed or
+	// aborted dial has been reaped, or after the session has been torn down.
+	Admit func(ctx context.Context) (release func(), err error)
 }
 
 // DefaultDialConcurrency is the default bound on background dials one
