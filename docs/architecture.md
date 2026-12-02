@@ -104,37 +104,56 @@ one shared session pool (`multistream.SessionPool`) for the whole stage:
   hardlink probe and the remote temp cleanup use pool sessions, so they add
   none. The connection warning and the daemon capacity check use the same
   number.
-- **Sharing.** Each file leases up to `--streams` sessions, least used first,
-  and opens its own SFTP handles on them. A session that comes up later is
-  handed to the file furthest below its `--streams`. Copy workers borrow
-  whichever of the file's handles is free.
-- **Ramp-up.** One dialer dials sessions strictly one at a time, so at most one
-  interactive prompt can be pending per pool. Copying starts as soon as the
-  pool is ready (see the next item); the remaining sessions join running files
-  in the background, and new handles join the file's writer/reader pool while
-  chunks are copying. When the work finishes first, the pending dial is
-  aborted and reaped.
+- **Sharing.** Each file leases up to `--streams` sessions and opens its own
+  SFTP handles on them. Files get even shares of the pool (water-filled over
+  the running files plus the files of the stage still to come, at most
+  `min(files, --jobs)` at once), and a file holds its sessions exclusively:
+  a file that finds no idle session while the pool is still ramping waits
+  for the next one instead of sharing. Every session that becomes idle (dialed
+  late, freed by a finished file, or a replacement) goes to the running file
+  furthest below its share and joins it mid-copy, unless a file still to
+  come needs it. Only a file that has no session at all while the pool can no
+  longer grow shares one (the least-used), which happens only when the
+  running files ask for more sessions than are live. A file never gives a
+  session back before it finishes. Copy workers borrow whichever of the
+  file's handles is free.
+- **Ramp-up.** One dialer dials sessions strictly one at a time, so the pool's
+  own logins never have two prompts pending. The hardlink probe and every
+  other routing decision use only the first session; the rest of the pool is
+  dialed after routing (`SessionPool.Warm`, called before any file of the
+  stage starts). Copying starts as soon as the pool is ready (see the next
+  item); the remaining sessions join running files in the background, and new
+  handles join the file's writer/reader pool while chunks are copying. When
+  the work finishes first, the pending dial is aborted and reaped.
 - **Interactive authentication.** The first session is dialed exactly as
-  before and may prompt. For system ssh, the second session is a foreground
-  probe with `-o BatchMode=yes`. If the probe authenticates, nothing in the
+  before and may prompt. For system ssh, `Warm` then dials a probe with
+  `-o BatchMode=yes`. If the probe authenticates, nothing in the
   configuration needs input: the pool is ready, and every later dial also
   uses BatchMode (it fails instead of prompting) and keeps ssh's stderr off
   the terminal. If the probe fails for any reason, the pool falls back to the
   historical behavior: every session is dialed in the foreground without
-  BatchMode before any file copies, so prompts appear one at a time and never
-  while transfer progress is drawn. The daemon transport never prompts and
-  always ramps in the background. Upload stages reach readiness through the
-  hardlink probe; download stages establish the pool before the first file
-  starts.
+  BatchMode inside `Warm`, after a one-line note, so prompts appear one at a
+  time and before any file's progress. A BatchMode dial (the probe or a
+  background dial) that has not finished after 5 s plus twice the first
+  dial's time is aborted, because OpenSSH under BatchMode still waits,
+  silently, for a FIDO touch: a timed-out probe selects the eager ramp, a
+  timed-out background dial stops the ramp. A stage routed to rsync dials
+  only the first session (one prompt for a password user). The daemon
+  transport never prompts and always ramps in the background. The per-file
+  `touch`/`test -ef`/`find` helpers are separate `ssh` processes without
+  BatchMode and are not covered by this rule.
 - **Failures.** The pool's first session failing fails the stage's tasks with
   the cause (checkpoints kept; an authentication cause still triggers
   `--on-auth-failure retry`). A later dial failing only stops the ramp: the
   stage continues on fewer sessions and prints one warning; the pool does not
   retry it. A session that ends on its own (ssh exits, data connection closes)
-  is reaped and never handed out again; files using it fail exactly as they
-  did with private sessions, keep their checkpoints, and resume later. In
-  background mode the pool dials a replacement. A handle that joins late and
-  finds the temp or source no longer matching the plan stops that file.
+  is reaped and never handed out again. Every file holding a handle on it
+  fails, keeps its checkpoint, and resumes later; because sessions are
+  exclusive unless the pool is oversubscribed, that is normally one file. In
+  background mode the pool dials a replacement, which goes to the file that
+  lost the session. After every session of an eager pool is lost, a new
+  attempt redials only the first session. A handle that joins late and finds
+  the temp or source no longer matching the plan stops that file.
 - **Durability.** Unchanged: a chunk is checkpointed only after an fsync
   through one of the file's handles succeeds (the server's fsync covers the
   file, not the handle), and a handle that joined late is one more handle to
