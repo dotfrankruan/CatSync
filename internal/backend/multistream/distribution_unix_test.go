@@ -164,7 +164,9 @@ func recvLease(t *testing.T, ch <-chan *Lease) *Lease {
 }
 
 // assertDistribution checks the pool's assignment invariants:
-//   - no session is idle while an active file lease is below its share;
+//   - no session is idle while an active file lease is below its share,
+//     except the one idle session kept for each lease ExpectLeases still
+//     expects;
 //   - no session is shared while the leases' wants fit the live sessions.
 func assertDistribution(t *testing.T, p *SessionPool) {
 	t.Helper()
@@ -176,8 +178,17 @@ func assertDistribution(t *testing.T, p *SessionPool) {
 	for _, l := range files {
 		totalWant += l.want
 	}
+	idle := 0
 	for _, s := range p.live {
 		if s.users == 0 {
+			idle++
+		}
+	}
+	if idle <= p.expectedLeasesLocked(len(files)) {
+		idle = 0 // every idle session is kept for an expected lease
+	}
+	for _, s := range p.live {
+		if s.users == 0 && idle > 0 {
 			for i, l := range files {
 				if have := l.liveLocked(); have < shares[i] {
 					t.Errorf("session %d idle while lease %d holds %d of its share %d", s.index, l.seq, have, shares[i])

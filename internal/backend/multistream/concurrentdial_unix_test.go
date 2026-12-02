@@ -516,3 +516,55 @@ func TestPoolConcurrentReplacements(t *testing.T) {
 	a.Release()
 	b.Release()
 }
+
+// TestPoolKeepsIdleSessionForExpectedLease: while ExpectLeases says another
+// file is coming, a file that already has a session leaves an idle one for
+// it, so the next file of the wave starts at once instead of waiting for
+// the ramp; once it has arrived, later sessions are split as before.
+// Without ExpectLeases the first file takes every idle session.
+func TestPoolKeepsIdleSessionForExpectedLease(t *testing.T) {
+	for _, expect := range []bool{true, false} {
+		t.Run(fmt.Sprintf("ExpectLeases=%v", expect), func(t *testing.T) {
+			const size = 8
+			d := newSteppedDialer(2)
+			p := newTestPool(t, context.Background(), SFTPConfig{Dial: d.dial}, size)
+			defer p.Close()
+			if expect {
+				p.ExpectLeases(2, 2)
+			}
+			if err := p.Warm(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "two sessions", func() bool { return p.Stats().Established == 2 })
+			a, err := p.Acquire(context.Background(), 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !expect {
+				if n := len(a.sessionIndexes()); n != 2 {
+					t.Errorf("the only file holds %d sessions, want both live ones", n)
+				}
+				a.Release()
+				return
+			}
+			if n := len(a.sessionIndexes()); n != 1 {
+				t.Fatalf("first file holds %d sessions, want 1 (one kept for the expected file)", n)
+			}
+			assertDistribution(t, p)
+			b, err := p.Acquire(context.Background(), 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := len(b.sessionIndexes()); n != 1 {
+				t.Fatalf("second file holds %d sessions at Acquire, want the kept one", n)
+			}
+			for established := 2; established < size; established++ {
+				d.step(t, p)
+				assertDistribution(t, p)
+			}
+			assertDisjointCover(t, 4, size, a, b)
+			a.Release()
+			b.Release()
+		})
+	}
+}

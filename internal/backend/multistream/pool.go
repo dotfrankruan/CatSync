@@ -190,7 +190,9 @@ func (s *poolSession) shutdown() error {
 //
 //   - A new lease takes idle sessions up to its share. With no idle session
 //     and the pool still ramping in the background, it waits for the next
-//     session instead of sharing a busy one.
+//     session instead of sharing a busy one. A lease that has a session
+//     leaves one idle session for each lease ExpectLeases still expects at
+//     once, so the next file of a wave starts without waiting for the ramp.
 //   - Every session that becomes idle — dialed late, released by a finished
 //     file, or a replacement — goes to the active lease furthest below its
 //     share, which picks it up mid-copy (Lease.Follow, AddClient).
@@ -1046,13 +1048,20 @@ func (p *SessionPool) sharesLocked(files []*Lease) []int {
 		wants = append(wants, l.want)
 		maxWant = max(maxWant, l.want)
 	}
-	if p.planConcurrent > 0 {
-		missing := min(p.planConcurrent-len(files), p.planTotal-p.acquired)
-		for i := 0; i < missing; i++ {
-			wants = append(wants, maxWant)
-		}
+	for i := 0; i < p.expectedLeasesLocked(len(files)); i++ {
+		wants = append(wants, maxWant)
 	}
 	return waterFill(wants, capacity)[:len(files)]
+}
+
+// expectedLeasesLocked is the number of file leases that ExpectLeases says
+// are still coming while active file leases are registered: the free
+// --jobs slots, at most the files not yet acquired.
+func (p *SessionPool) expectedLeasesLocked(active int) int {
+	if p.planConcurrent <= 0 {
+		return 0
+	}
+	return max(0, min(p.planConcurrent-active, p.planTotal-p.acquired))
 }
 
 // waterFill splits capacity over wants one unit per round, in order, so
@@ -1084,7 +1093,10 @@ func waterFill(wants []int, capacity int) []int {
 //  1. Each idle live session goes to the lease furthest below its share
 //     (a lease with no session first, then the largest deficit, then the
 //     fewest sessions, then the oldest). A lease with no session takes an
-//     idle session even beyond its share.
+//     idle session even beyond its share. A lease that already has a
+//     session leaves one idle session for each lease ExpectLeases still
+//     expects, so a file that starts a moment later (the next file of the
+//     same wave) starts on an idle session instead of waiting for the ramp.
 //  2. When the pool cannot grow any more, a lease that still has no
 //     session shares the least-used live session. No other lease shares.
 func (p *SessionPool) rebalanceLocked() {
@@ -1093,6 +1105,13 @@ func (p *SessionPool) rebalanceLocked() {
 		return
 	}
 	shares := p.sharesLocked(files)
+	expected := p.expectedLeasesLocked(len(files))
+	idle := 0
+	for _, s := range p.live {
+		if s.users == 0 {
+			idle++
+		}
+	}
 	changed := false
 	for _, s := range p.live {
 		if s.users > 0 {
@@ -1101,7 +1120,7 @@ func (p *SessionPool) rebalanceLocked() {
 		best, bestHave := -1, 0
 		for i, l := range files {
 			have := l.liveLocked()
-			if have >= l.want || (have > 0 && have >= shares[i]) {
+			if have >= l.want || (have > 0 && (have >= shares[i] || idle <= expected)) {
 				continue
 			}
 			if best < 0 || leaseBefore(have, shares[i]-have, bestHave, shares[best]-bestHave) {
@@ -1112,6 +1131,7 @@ func (p *SessionPool) rebalanceLocked() {
 			break
 		}
 		p.assignLocked(files[best], s)
+		idle--
 		changed = true
 	}
 	if !p.canGrowLocked() {
