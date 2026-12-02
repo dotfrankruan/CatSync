@@ -212,11 +212,25 @@ func TestSSHMuxNativeCommandShapes(t *testing.T) {
 	if len(k.sftp) == 0 {
 		t.Fatal("no SFTP data sessions")
 	}
+	// The session pool dials its first session exactly like a normal ssh
+	// and every later one (the BatchMode probe and the background ramp)
+	// with -o BatchMode=yes. Both kinds must keep the multiplexing opt-out:
+	// a probe that went through the master would log in trivially and say
+	// nothing about the logins the data streams make themselves.
 	wantSFTP := []string{"-6", "-p", "2222", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-T", "-s", "u@h", "sftp"}
-	for _, inv := range k.sftp {
-		if !reflect.DeepEqual(inv.Args, wantSFTP) {
-			t.Errorf("SFTP stream argv = %v\nwant %v", inv.Args, wantSFTP)
+	wantBatchSFTP := []string{"-6", "-p", "2222", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "BatchMode=yes", "-T", "-s", "u@h", "sftp"}
+	var batch int
+	for i, inv := range k.sftp {
+		switch {
+		case reflect.DeepEqual(inv.Args, wantSFTP):
+		case i > 0 && reflect.DeepEqual(inv.Args, wantBatchSFTP):
+			batch++
+		default:
+			t.Errorf("SFTP stream argv %d = %v\nwant %v or (after the first) %v", i, inv.Args, wantSFTP, wantBatchSFTP)
 		}
+	}
+	if batch == 0 {
+		t.Errorf("no BatchMode SFTP dial (the pool's probe) among %d sessions", len(k.sftp))
 	}
 	mux.assertCleanedUp()
 }
@@ -724,6 +738,57 @@ func TestSSHMuxOffNativeSFTP(t *testing.T) {
 		for _, a := range inv.Args {
 			if strings.Contains(a, "Control") {
 				t.Errorf("ssh argv carries a multiplexing option with --ssh-mux off: %v", inv.Args)
+			}
+		}
+	}
+	mux.assertCleanedUp()
+}
+
+// TestSSHMuxUserMasterNativeSFTPBatchMode: when ssh -G shows the user's own
+// ControlPath, auto mode switches to off. The session pool's BatchMode probe
+// and background dials then carry only -o BatchMode=yes, with no
+// ControlMaster/ControlPath option, so they go through the user's master
+// exactly as ssh_config says, like the first session.
+func TestSSHMuxUserMasterNativeSFTPBatchMode(t *testing.T) {
+	if !mockexec.SFTPServerAvailable() {
+		t.Skip("real sftp-server is unavailable")
+	}
+	mux := newMuxEnv(t)
+	h := newHarness(t)
+	h.writeSrc("huge.bin", 4096)
+	h.writeSrc("sub/big.bin", 3000)
+	post := h.writeManifest("post", manifestContent(h.newFileRecord("huge.bin")+h.newFileRecord("sub/big.bin")))
+	h.scriptSSHFreshDest(post)
+	cfg := h.configNative()
+	cfg.Env = h.nativeEnv(mux.env(), mockexec.EnvSSHConfigDump+"=controlmaster auto\ncontrolpath /home/u/.ssh/cm-abc\nconnecttimeout none\n")
+	cfg.Backend = state.BackendMSCP
+	cfg.SSHMux = "auto"
+	if _, err := Sync(context.Background(), cfg); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	k := classifySSH(h.invocations())
+	if len(k.probe) != 1 || len(k.master) != 0 || len(k.exit) != 0 {
+		t.Errorf("probe/master/exit = %d/%d/%d, want 1/0/0", len(k.probe), len(k.master), len(k.exit))
+	}
+	wantSFTP := []string{"-T", "-s", "u@h", "sftp"}
+	wantBatchSFTP := []string{"-o", "BatchMode=yes", "-T", "-s", "u@h", "sftp"}
+	var batch int
+	for i, inv := range k.sftp {
+		switch {
+		case reflect.DeepEqual(inv.Args, wantSFTP):
+		case i > 0 && reflect.DeepEqual(inv.Args, wantBatchSFTP):
+			batch++
+		default:
+			t.Errorf("SFTP argv %d = %v, want %v or (after the first) %v", i, inv.Args, wantSFTP, wantBatchSFTP)
+		}
+	}
+	if batch == 0 {
+		t.Error("no BatchMode SFTP dial")
+	}
+	for _, inv := range toolInvocations(h.invocations(), "ssh") {
+		for _, a := range inv.Args {
+			if strings.Contains(a, "ControlMaster=") || strings.Contains(a, "ControlPath=") {
+				t.Errorf("ssh argv overrides the user's master: %v", inv.Args)
 			}
 		}
 	}
