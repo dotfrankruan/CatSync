@@ -588,9 +588,9 @@ func (e *Executor) closeRemote(ctx context.Context) {
 }
 
 // plannedBudget computes the daemon resource peak of a plan.
-func (e *Executor) plannedBudget(out *PlanOutcome, jobs, streams, threshold int, largeThreshold int) (sfwPeak, execPeak int) {
+func (e *Executor) plannedBudget(out *PlanOutcome, jobs, streams, threshold int, largeThreshold int) (sfwPeak, execPeak, rpcJobs int) {
 	if out == nil || out.Result == nil {
-		return 0, 0
+		return 0, 0, jobs
 	}
 	var large, smallSFTP, smallBatch int
 	var fpsyncItems []partition.Item
@@ -620,7 +620,28 @@ func (e *Executor) plannedBudget(out *PlanOutcome, jobs, streams, threshold int,
 	if conservative > 0 {
 		execPeak++
 	}
-	return sfwPeak, execPeak
+	return sfwPeak, execPeak, rpcConcurrency(jobs, large, smallSFTP, smallBatch)
+}
+
+// rpcConcurrency is how many control RPCs a run can have in flight at once,
+// the argument of daemon.RPCConnBudget in the MaxConns precheck.
+//
+// One stage at a time, that is --jobs: the per-file RPCs (stat, samefile,
+// mtime) of the files the stage runs at once. When two or more of the
+// new-file stages have work, they may overlap (overlap.go), and each keeps
+// its own --jobs limit: both native stages then run per-file RPCs for up to
+// min(files, --jobs) files each, and parallel-rsync can add one stage-level
+// RPC (mkdir, the source recheck) of its own. The precheck takes the larger
+// of the two, so a plan that fits never meets a full MaxConns because of
+// RPCs alone. (The data connections the precheck counts are already the sum
+// of both pools and the rsync batches, which is what overlapping stages
+// can hold at once; the overlap budget only lowers that.)
+func rpcConcurrency(jobs, large, sftpSmall, batches int) int {
+	jobs = max(jobs, 1)
+	if btoi(large > 0)+btoi(sftpSmall > 0)+btoi(batches > 0) < 2 {
+		return jobs
+	}
+	return max(jobs, min(large, jobs)+min(sftpSmall, jobs)+btoi(batches > 0))
 }
 
 // precheckDaemon enforces features, encoding, and capacity before any run
@@ -640,7 +661,7 @@ func (e *Executor) precheckDaemon(out *PlanOutcome) error {
 	if streams < 1 {
 		streams = 1
 	}
-	sfwPeak, execPeak := e.plannedBudget(out, jobs, streams, 0, int(e.cfg.LargeThreshold))
+	sfwPeak, execPeak, rpcJobs := e.plannedBudget(out, jobs, streams, 0, int(e.cfg.LargeThreshold))
 	needExec := e.cfg.Mirror
 	if out.Result != nil {
 		for _, d := range out.Result.Decisions {
@@ -673,7 +694,7 @@ func (e *Executor) precheckDaemon(out *PlanOutcome) error {
 	} else {
 		execPeak = 0
 	}
-	if err := e.checkTotalCapacity(sfwPeak, execPeak, jobs, lim.MaxConns); err != nil {
+	if err := e.checkTotalCapacity(sfwPeak, execPeak, rpcJobs, lim.MaxConns); err != nil {
 		return err
 	}
 	return e.validateDaemonPaths(out)
@@ -746,7 +767,7 @@ func (e *Executor) precheckDaemonRun(run *state.Run) error {
 	} else {
 		execPeak = 0
 	}
-	if err := e.checkTotalCapacity(sfwPeak, execPeak, jobs, lim.MaxConns); err != nil {
+	if err := e.checkTotalCapacity(sfwPeak, execPeak, rpcConcurrency(jobs, large, smallSFTP, len(batches)), lim.MaxConns); err != nil {
 		return err
 	}
 	for _, t := range run.Tasks {
@@ -775,13 +796,14 @@ func (e *Executor) checkCapacity(kind string, required, limit int) error {
 // checkTotalCapacity checks the planned direct-TCP peak against the
 // server's global connection budget (MaxConns). Every SFTP stream and exec
 // channel is its own TCP connection there, and control RPCs need
-// daemon.RPCConnBudget(jobs) more. QUIC multiplexes one connection, and a
+// daemon.RPCConnBudget(rpcJobs) more, rpcJobs being the RPCs that can be in
+// flight at once (rpcConcurrency). QUIC multiplexes one connection, and a
 // zero MaxConns (not advertised) is not checked.
-func (e *Executor) checkTotalCapacity(sftpPeak, execPeak, jobs, maxConns int) error {
+func (e *Executor) checkTotalCapacity(sftpPeak, execPeak, rpcJobs, maxConns int) error {
 	if e.daemonTransport() == "quic" || maxConns <= 0 {
 		return nil
 	}
-	rpc := daemon.RPCConnBudget(jobs)
+	rpc := daemon.RPCConnBudget(rpcJobs)
 	required := sftpPeak + execPeak + rpc
 	if required <= maxConns {
 		return nil

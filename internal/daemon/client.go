@@ -726,11 +726,12 @@ const (
 
 // RPCConnBudget is the number of global connection slots (the server's
 // MaxConns) a direct-TCP client can need for control RPCs on top of its
-// SFTP and exec connections, for a transfer with the given --jobs: one
-// in-flight per-file RPC (stat, samefile, mtime) per job while other jobs
-// hold their streams, plus one for the sequential control RPCs and the
-// detached heartbeat, which is also the keep-alive connection
-// (rpcMaxIdleConns). Each RPC connection beyond these is idle and the
+// SFTP and exec connections, when up to jobs RPCs can be in flight at once
+// (--jobs, or more while transfer stages overlap; the executor's
+// rpcConcurrency): one in-flight per-file RPC (stat, samefile, mtime) per
+// job while other jobs hold their streams, plus one for the sequential
+// control RPCs and the detached heartbeat, which is also the keep-alive
+// connection (rpcMaxIdleConns). Each RPC connection beyond these is idle and the
 // server evicts it at the cap. The executor adds this to its pre-flight
 // MaxConns check.
 func RPCConnBudget(jobs int) int {

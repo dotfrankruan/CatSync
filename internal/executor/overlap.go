@@ -666,8 +666,19 @@ const overlapSSHLogins = multistream.DefaultDialConcurrency
 // overlapLoginLimit is the run-wide login bound for this run's transport:
 // overlapSSHLogins over ssh; over the daemon transport, the bound one pool
 // used before (daemonDialConcurrency: min(4, MaxPendingHandshake/2) over
-// TCP, which leaves half of the server's handshake slots to the control
-// RPCs and exec channels; 4 over QUIC).
+// TCP; 4 over QUIC).
+//
+// Over TCP the limit covers every handshake the overlapping stages start:
+// both pools' SFTP dials, the rsync batches' exec channels (rsyncLogin),
+// and the control RPCs they make (the per-file SetMtime/SameFile/
+// RemoteIdentity hooks through SFTPConfig.Handshake, MkdirParents and the
+// source recheck through gateRemoteOp). Control RPCs keep one idle
+// keep-alive connection (daemon.RPCConnBudget), so most of those RPCs make
+// no handshake at all and the gate overcounts them, which only slows them
+// a little. Concurrent handshakes from the group therefore stay at or below
+// half of MaxPendingHandshake, and the other half stays free for RPCs made
+// outside the gate (the detached heartbeat, verification after the group)
+// and other clients.
 func (e *Executor) overlapLoginLimit() int {
 	if r, ok := e.remote.(daemonRemote); ok && r.client != nil {
 		return daemonDialConcurrency(r.client.Limits(), e.daemonTransport())

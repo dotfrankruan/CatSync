@@ -244,3 +244,28 @@ func TestOverlapWithUserControlMaster(t *testing.T) {
 	}
 	mux.assertCleanedUp()
 }
+
+// TestRPCConcurrencyCoversOverlappingStages: the MaxConns precheck's RPC
+// share is --jobs when one stage runs at a time and grows to both native
+// stages' running files (plus parallel-rsync's stage-level RPC) when the
+// stages may overlap.
+func TestRPCConcurrencyCoversOverlappingStages(t *testing.T) {
+	for _, tc := range []struct {
+		jobs, large, sftpSmall, batches, want int
+	}{
+		{4, 0, 0, 0, 4},
+		{4, 8, 0, 0, 4}, // one stage: --jobs
+		{4, 0, 9, 0, 4}, // one stage: --jobs
+		{4, 1, 4, 0, 5}, // overlap: 1 large + 4 small files at once
+		{4, 4, 4, 2, 9}, // overlap: 4 + 4 files and parallel-rsync
+		{4, 1, 0, 3, 4}, // overlap, but fewer RPCs than --jobs
+		{0, 2, 2, 0, 2}, // jobs below 1 counts as 1 per stage
+		{8, 3, 2, 1, 8}, // never below --jobs
+		{2, 64, 64, 64, 5},
+	} {
+		got := rpcConcurrency(tc.jobs, tc.large, tc.sftpSmall, tc.batches)
+		if got != tc.want {
+			t.Errorf("rpcConcurrency(jobs=%d, large=%d, sftpSmall=%d, batches=%d) = %d, want %d", tc.jobs, tc.large, tc.sftpSmall, tc.batches, got, tc.want)
+		}
+	}
+}
