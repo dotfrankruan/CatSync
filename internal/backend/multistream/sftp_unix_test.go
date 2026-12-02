@@ -289,7 +289,12 @@ func runFakeSSH() int {
 	if os.Getenv(envHangBatch) != "" && strings.Contains(strings.Join(os.Args[1:], " "), "BatchMode=yes") {
 		// Like OpenSSH under BatchMode with a key that needs a touch:
 		// silent, until someone touches it (never) or the dial is killed.
-		select {}
+		// Sleep rather than select {}: with no other goroutine and no
+		// timer, the runtime may report "all goroutines are asleep -
+		// deadlock!" and exit 2 at once, as it does on macOS.
+		for {
+			time.Sleep(time.Hour)
+		}
 	}
 	if ms := envInt(envDialDelayMS); ms > 0 {
 		time.Sleep(time.Duration(ms) * time.Millisecond)
