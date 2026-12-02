@@ -339,6 +339,13 @@ type Executor struct {
 	forceSequential bool
 	// stageHook, when set by tests, observes stage boundaries.
 	stageHook func(stage, event string)
+	// sessionEventHook, when set by tests, observes every SFTP pool event
+	// of the native stages.
+	sessionEventHook func(stage string, ev multistream.SessionEvent)
+	// overlapDoneHook, when set by tests, receives the connection budget's
+	// slots still in use and its peak once every overlapping stage
+	// returned.
+	overlapDoneHook func(used, peak int)
 }
 
 func newExecutor(cfg Config) (*Executor, error) {

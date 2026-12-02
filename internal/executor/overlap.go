@@ -418,6 +418,9 @@ func (e *Executor) runNewFileStages(ctx context.Context) []stageResult {
 	}
 	wg.Wait()
 	e.overlap = nil
+	if e.overlapDoneHook != nil {
+		e.overlapDoneHook(ov.budget.stats())
+	}
 	e.retryAuthFailedStages(ctx, stages, results)
 	return results
 }

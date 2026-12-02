@@ -92,6 +92,11 @@ const sftpFstatLog = "sftp-fstats"
 // track_log key, so tests can measure concurrent rsync plus SFTP processes.
 const EnvSFTPTrackLog = "MOCKEXEC_SFTP_TRACK_LOG"
 
+// EnvSFTPDialDelayMS makes every served SFTP session wait this many
+// milliseconds before answering the handshake, like a login round trip, so
+// a pool's concurrent background dials overlap in time.
+const EnvSFTPDialDelayMS = "MOCKEXEC_SFTP_DIAL_DELAY_MS"
+
 // EnvSSHNative gates the ssh emulation: only with it set does the mock ssh
 // answer SFTP subsystem and controlled metadata commands against the local
 // filesystem. Without it the tool stays purely script-driven, so legacy
@@ -177,6 +182,11 @@ optionsDone:
 		if log := os.Getenv(EnvSFTPTrackLog); log != "" {
 			appendLine(log, "start")
 			defer appendLine(log, "end")
+		}
+		if ms := envPositive(EnvSFTPDialDelayMS); ms > 0 {
+			// The login cost: the process is alive (and tracked) but has
+			// not answered the SFTP handshake yet.
+			time.Sleep(time.Duration(ms) * time.Millisecond)
 		}
 		if os.Getenv(EnvSFTPNoExt) != "" {
 			return serveInMemNoExt(), true

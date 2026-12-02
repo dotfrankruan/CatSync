@@ -65,6 +65,9 @@ func (e *Executor) newStagePool(ctx context.Context, stage string, files, stream
 func (sp *stagePool) onEvent(e *Executor) func(multistream.SessionEvent) {
 	prefix := strings.ReplaceAll(sp.stage, "-", "_")
 	return func(ev multistream.SessionEvent) {
+		if e.sessionEventHook != nil {
+			e.sessionEventHook(sp.stage, ev)
+		}
 		if sp.rec != nil {
 			name := prefix + "_" + ev.Kind.String()
 			if ev.Session >= 0 {
