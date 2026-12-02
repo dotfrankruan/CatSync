@@ -114,6 +114,10 @@ func TestSFTPPoolRejectsBadStreamCount(t *testing.T) {
 	}
 }
 
+// TestSFTPPoolNthSessionFailsAndRecycles pins WithClients' all-or-nothing
+// contract, which it keeps for short operations. Transfers moved to
+// SessionPool, whose degrade-on-later-failure semantics are covered in
+// sessionpool_unix_test.go (TestSessionPoolLaterFailureDegrades).
 func TestSFTPPoolNthSessionFailsAndRecycles(t *testing.T) {
 	dir := t.TempDir()
 	cfg := helperConfig(t, dir, envFailNth+"=3")

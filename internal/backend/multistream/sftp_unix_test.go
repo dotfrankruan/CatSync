@@ -37,6 +37,15 @@ const (
 	envFailNth    = "CATSYNC_TEST_SFTP_FAILNTH"    // the Nth invocation exits 42
 	envRealServer = "CATSYNC_TEST_SFTP_REALSERVER" // run the real sftp-server
 	envNoExt      = "CATSYNC_TEST_SFTP_NOEXT"      // advertise no SFTP extensions
+
+	// The knobs below count only SFTP subsystem invocations (never remote
+	// commands), in the record directory's "sftp-count" file. A pool dials
+	// sequentially, so the counter is race-free.
+	envFailFrom    = "CATSYNC_TEST_SFTP_FAILFROM"     // the Nth and later sftp sessions exit 42
+	envGateFrom    = "CATSYNC_TEST_SFTP_GATE_FROM"    // the Nth and later sftp sessions wait for envGate
+	envGate        = "CATSYNC_TEST_SFTP_GATE"         // path whose existence opens the gate
+	envRejectBatch = "CATSYNC_TEST_SFTP_REJECT_BATCH" // BatchMode dials fail like a password-only login
+	envDieAfter    = "CATSYNC_TEST_SFTP_DIE_AFTER"    // real server dies after N client bytes
 )
 
 // sftpServerBin is the real OpenSSH sftp-server used by the fake-ssh helper
@@ -225,6 +234,10 @@ func parseEpochNanos(s string) (time.Time, error) {
 func runFakeSSH() int {
 	if dir := os.Getenv(envRecord); dir != "" {
 		_ = os.WriteFile(filepath.Join(dir, "argv"), []byte(strings.Join(os.Args[1:], "\x00")), 0o600)
+		if af, err := os.OpenFile(filepath.Join(dir, "argvs"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err == nil {
+			fmt.Fprintln(af, strings.Join(os.Args[1:], "\x00"))
+			af.Close()
+		}
 		_ = os.WriteFile(filepath.Join(dir, "pid"), []byte(fmt.Sprint(os.Getpid())), 0o600)
 		// Append to the per-pool pid log; sessions start sequentially, so
 		// appends never race.
@@ -266,6 +279,34 @@ func runFakeSSH() int {
 	if isCommandArgv(os.Args[1:]) {
 		return runRemoteCommand(os.Args[1:])
 	}
+	if os.Getenv(envRejectBatch) != "" && strings.Contains(strings.Join(os.Args[1:], " "), "BatchMode=yes") {
+		fmt.Fprintln(os.Stderr, "alice@example.com: Permission denied (publickey,password).")
+		return 255
+	}
+	if code, ok := sftpCountKnobs(); ok {
+		return code
+	}
+	if limit := envInt(envDieAfter); limit > 0 && os.Getenv(envRealServer) != "" && realServerAvailable() {
+		cmd := exec.Command(sftpServerBin())
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			return 2
+		}
+		if err := cmd.Start(); err != nil {
+			return 2
+		}
+		if _, err := io.CopyN(stdin, os.Stdin, int64(limit)); err != nil {
+			_ = stdin.Close()
+			_ = cmd.Wait()
+			return 0
+		}
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		fmt.Fprintln(os.Stderr, "fake ssh: session died")
+		return 255
+	}
 	if os.Getenv(envRealServer) != "" && realServerAvailable() {
 		// The real server inherits our stdio exactly; no copying, no shell.
 		cmd := exec.Command(sftpServerBin())
@@ -285,6 +326,47 @@ func runFakeSSH() int {
 	srv := sftp.NewRequestServer(stdioConn{os.Stdin, os.Stdout}, sftp.InMemHandler())
 	_ = srv.Serve()
 	return 0
+}
+
+func envInt(name string) int {
+	var n int
+	if v := os.Getenv(name); v != "" {
+		if _, err := fmt.Sscanf(v, "%d", &n); err != nil {
+			return 0
+		}
+	}
+	return n
+}
+
+// sftpCountKnobs applies the sftp-session-count knobs. It reports an exit
+// code when this session must fail.
+func sftpCountKnobs() (int, bool) {
+	from, gateFrom := envInt(envFailFrom), envInt(envGateFrom)
+	dir := os.Getenv(envRecord)
+	if (from <= 0 && gateFrom <= 0) || dir == "" {
+		return 0, false
+	}
+	path := filepath.Join(dir, "sftp-count")
+	count := 0
+	if data, err := os.ReadFile(path); err == nil {
+		fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &count)
+	}
+	count++
+	_ = os.WriteFile(path, []byte(fmt.Sprint(count)), 0o600)
+	if from > 0 && count >= from {
+		fmt.Fprintln(os.Stderr, "fake ssh: no more sessions")
+		return 42, true
+	}
+	if gateFrom > 0 && count >= gateFrom {
+		gate := os.Getenv(envGate)
+		for {
+			if _, err := os.Stat(gate); err == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	return 0, false
 }
 
 // helperProgram returns the fake-ssh program: a copy of this package's test
