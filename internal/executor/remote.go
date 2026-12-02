@@ -375,6 +375,7 @@ func (r daemonRemote) SFTPConfig() multistream.SFTPConfig {
 		OnSession: func(delta int) {
 			r.e.progressConnDelta(delta)
 		},
+		DialConcurrency: daemonDialConcurrency(client.Limits(), r.e.daemonTransport()),
 		Dial: func(ctx context.Context) (io.ReadWriteCloser, func(), error) {
 			conn, err := client.DialSFTP(ctx)
 			if err != nil {
@@ -400,6 +401,31 @@ func (r daemonRemote) SFTPConfig() multistream.SFTPConfig {
 		},
 	}
 	return cfg
+}
+
+// daemonDialConcurrency bounds the concurrent background dials of one
+// session pool on the daemon transport.
+//
+// Over TCP every SFTP session is a new mutual-TLS connection, and the
+// server takes a handshake slot (MaxPendingHandshake, advertised in its
+// limits) for it until the handshake completes; a connection that finds
+// every slot taken is closed at once, which the pool sees as a failed dial
+// that stops its ramp. The control RPCs (one TLS connection each: the HTTP
+// client keeps no idle connections) and exec channels take slots too, so a
+// pool uses at most half of them, and never more than
+// multistream.DefaultDialConcurrency. A server limit of 1 makes the pool
+// dial sequentially, exactly as before.
+//
+// QUIC SFTP streams are opened on the one run connection without a TLS
+// handshake, and the stream budget the pool is sized against already
+// covers every one of them, so the default bound applies. (A real server
+// always advertises a positive MaxPendingHandshake; zero, an unknown limit,
+// also gets the default.)
+func daemonDialConcurrency(lim protocol.Limits, transport string) int {
+	if transport == "quic" || lim.MaxPendingHandshake <= 0 {
+		return multistream.DefaultDialConcurrency
+	}
+	return max(1, min(multistream.DefaultDialConcurrency, lim.MaxPendingHandshake/2))
 }
 
 func (r daemonRemote) RequireStage(ctx context.Context) error {
