@@ -110,6 +110,7 @@ func overlapCopyArgs(state, src, dest string) []string {
 // sessions are live at the same time, the run never holds more than
 // --jobs × --streams transfer connections, and the tree arrives byte-exact.
 func TestProcessSSHOverlapCopy(t *testing.T) {
+	requireGNURemote(t)
 	track := filepath.Join(t.TempDir(), "track.log")
 	env := newRunEnv(t, "CATSYNC_SSHH_TRACK="+track, "CATSYNC_SSHH_RATE_KBPS=512")
 	src := t.TempDir()
@@ -138,6 +139,7 @@ func TestProcessSSHOverlapCopy(t *testing.T) {
 // need a password (BatchMode is rejected) keeps the stages one after another,
 // so no rsync connection ever runs next to an SFTP session.
 func TestProcessSSHSequentialWhenBatchModeRejected(t *testing.T) {
+	requireGNURemote(t)
 	track := filepath.Join(t.TempDir(), "track.log")
 	env := newRunEnv(t, "CATSYNC_SSHH_TRACK="+track, "CATSYNC_SSHH_REJECT_BATCH=1")
 	src := t.TempDir()
@@ -160,6 +162,7 @@ func TestProcessSSHSequentialWhenBatchModeRejected(t *testing.T) {
 // SFTP sessions are both live leaves a resumable run, and resume completes
 // the tree byte-exact.
 func TestProcessSSHOverlapInterruptThenResume(t *testing.T) {
+	requireGNURemote(t)
 	track := filepath.Join(t.TempDir(), "track.log")
 	env := newRunEnv(t, "CATSYNC_SSHH_TRACK="+track, "CATSYNC_SSHH_RATE_KBPS=256")
 	src := t.TempDir()

@@ -16,6 +16,10 @@
 //	CATSYNC_SSHH_REJECT_BATCH reject "-o BatchMode=yes" invocations as ssh
 //	                          does when it would need a password
 //	CATSYNC_SSHH_TRACK        append "start|end <pid> <unix-ns> <kind>"
+//	CATSYNC_SSHH_REMOTE_PATH  directories put first on PATH for remote
+//	                          commands, so the "remote" side can provide
+//	                          the GNU find and touch CatSync's remote
+//	                          commands need on a host whose own are BSD
 //	CATSYNC_SFTP_SERVER       sftp-server path for the sftp subsystem
 package main
 
@@ -117,6 +121,9 @@ func main() {
 			kind = "rsync"
 		}
 		cmd = exec.Command("/bin/sh", "-c", command)
+		if dirs := os.Getenv("CATSYNC_SSHH_REMOTE_PATH"); dirs != "" {
+			cmd.Env = append(os.Environ(), "PATH="+dirs+string(os.PathListSeparator)+os.Getenv("PATH"))
+		}
 	}
 	track := os.Getenv("CATSYNC_SSHH_TRACK")
 	trackLine(track, "start", kind)
