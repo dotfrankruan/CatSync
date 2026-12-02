@@ -102,12 +102,19 @@ func (e *Executor) nativeSmallStage(ctx context.Context) error {
 		if !hardlinkOK {
 			return e.routeSmallWithoutHardlink(idxs, ckptDir)
 		}
+		// Routing is decided and Warm never reroutes (a failed Warm fails
+		// the stage's tasks): an overlapping parallel-rsync may start now
+		// instead of waiting for this pool to come up.
+		e.smallRoutingSettled()
 		// Routing used the first session only; the rest of the pool comes
-		// up (and may prompt) now, before any file starts.
+		// up now, before any file starts. Sequentially it may prompt; while
+		// stages overlap the pool is NoPrompt and cannot.
 		if err := e.warmStagePool(ctx, sp, e.tasksAt(idxs)); err != nil {
 			return err
 		}
 	}
+	// No task can be rerouted to parallel-rsync any more: let it start.
+	e.smallRoutingSettled()
 
 	tasks := e.tasksAt(idxs)
 	if !upload {

@@ -1,0 +1,413 @@
+package executor
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/dotfrankruan/CatSync/internal/discovery"
+	"github.com/dotfrankruan/CatSync/internal/process"
+	"github.com/dotfrankruan/CatSync/internal/state"
+)
+
+// Stage overlap
+//
+// The transfer stages that write new files — native-small (SFTP),
+// parallel-rsync (rsync batches), and native-large (multistream SFTP) — own
+// disjoint paths, use their own connections, and never change directory
+// attributes (parallel-rsync runs with --no-implied-dirs, the native stages
+// only create files), so they may run at the same time. Everything else
+// keeps its order:
+//
+//   - parallel-rsync starts only after native-small has made its routing
+//     decision, because native-small hands never-started files to
+//     parallel-rsync when the server lacks hardlink@openssh.com.
+//   - The conservative rsync stage runs after all three. It receives the
+//     large files native-large reroutes, and for uploads it creates and sets
+//     the attributes (mode, mtime) of implied parent directories, which
+//     could make a directory read-only under a running native write or be
+//     undone by one. Running it last keeps today's final directory state.
+//   - mirror-reconcile (the only stage that deletes) and verification run
+//     strictly after every transfer stage, mirror-reconcile only when no
+//     stage failed.
+//
+// Prompt-safety rule: stages overlap only when nothing they start can ask
+// for input. The daemon transport never prompts. For the ssh transport one
+// "ssh -o BatchMode=yes host true" probe must succeed first; while stages
+// overlap, every ssh CatSync starts (rsync's -e transport, the SFTP session
+// pools, and the mkdir/manifest helper calls) also carries BatchMode, so a
+// credential that expires mid-run makes a connection fail instead of
+// prompting. If the probe fails, the stages run one after another exactly
+// as before, and ssh may prompt as before. Interactive re-authentication
+// (--on-auth-failure retry) never runs while stages overlap: a stage that
+// failed authentication is retried after all overlapping stages returned,
+// one stage at a time, behind a single prompt.
+//
+// Connection budget: while stages overlap, the rsync processes of
+// parallel-rsync and the SFTP sessions of both native pools share one
+// budget of min(--jobs × --streams, MaxSSHConnections) connections — the
+// number --jobs × --streams has always described as the run's connection
+// estimate, and never less than any single stage needs on its own.
+// parallel-rsync reserves its batch slots (at most --jobs) before any stage
+// starts and returns them as its last batches finish; every SFTP dial waits
+// for a free slot, so the pools ramp up into whatever the rsync batches
+// leave and grow as they finish. Each stage keeps its own --jobs limit.
+// Short helper calls (mkdir, manifest) are not counted, as before.
+
+// overlapBudget is the run-wide connection budget while stages overlap.
+func overlapBudget(jobs, streams int) int {
+	return min(MaxSSHConnections, max(jobs, 1)*max(streams, 1))
+}
+
+// connBudget is a counting semaphore of transfer connections.
+type connBudget struct {
+	mu      sync.Mutex
+	limit   int
+	used    int
+	peak    int
+	changed chan struct{}
+}
+
+func newConnBudget(limit int) *connBudget {
+	return &connBudget{limit: limit, changed: make(chan struct{})}
+}
+
+// tryAcquire takes up to n free slots without waiting and reports how many
+// it took.
+func (b *connBudget) tryAcquire(n int) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n = max(0, min(n, b.limit-b.used))
+	b.used += n
+	b.peak = max(b.peak, b.used)
+	return n
+}
+
+// acquire waits for one slot.
+func (b *connBudget) acquire(ctx context.Context) error {
+	b.mu.Lock()
+	for b.used >= b.limit {
+		ch := b.changed
+		b.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		b.mu.Lock()
+	}
+	b.used++
+	b.peak = max(b.peak, b.used)
+	b.mu.Unlock()
+	return nil
+}
+
+// release returns n slots.
+func (b *connBudget) release(n int) {
+	if n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.used -= n
+	if b.used < 0 {
+		panic("executor: connection budget released more slots than it lent")
+	}
+	close(b.changed)
+	b.changed = make(chan struct{})
+	b.mu.Unlock()
+}
+
+// admit is the SFTPConfig.Admit hook: one slot per SFTP session.
+func (b *connBudget) admit(ctx context.Context) (func(), error) {
+	if err := b.acquire(ctx); err != nil {
+		return nil, err
+	}
+	var once sync.Once
+	return func() { once.Do(func() { b.release(1) }) }, nil
+}
+
+// stats reports the slots in use and the largest number ever in use.
+func (b *connBudget) stats() (used, peak int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.used, b.peak
+}
+
+// overlapRun is the state shared by overlapping stages. It exists only
+// while they run; Executor.overlap is nil otherwise.
+type overlapRun struct {
+	budget *connBudget
+	// noPrompt: the ssh transport passed the BatchMode probe, so every ssh
+	// started while stages overlap carries BatchMode.
+	noPrompt bool
+
+	mu            sync.Mutex
+	smallReserved int // slots reserved for parallel-rsync, not yet claimed
+
+	smallRouted     chan struct{} // closed once native-small stops rerouting
+	smallRoutedOnce sync.Once
+}
+
+// takeSmallReservation hands parallel-rsync the slots reserved for it.
+func (ov *overlapRun) takeSmallReservation() int {
+	ov.mu.Lock()
+	defer ov.mu.Unlock()
+	n := ov.smallReserved
+	ov.smallReserved = 0
+	return n
+}
+
+// transferStage is one stage of the overlap group.
+type transferStage struct {
+	name    string
+	backend state.Backend
+	fn      func(context.Context) error
+}
+
+// stageResult is one stage's outcome, in canonical stage order.
+type stageResult struct {
+	name string
+	err  error
+}
+
+// hook reports a stage boundary to tests.
+func (e *Executor) hook(stage, event string) {
+	if e.stageHook != nil {
+		e.stageHook(stage, event)
+	}
+}
+
+// overlapNoPrompt reports whether ssh processes started now must carry
+// BatchMode because stages overlap.
+func (e *Executor) overlapNoPrompt() bool {
+	return e.overlap != nil && e.overlap.noPrompt
+}
+
+// noPromptArgv inserts "-o BatchMode=yes" after the program of a helper ssh
+// argv while stages overlap.
+func (e *Executor) noPromptArgv(argv []string) []string {
+	if !e.overlapNoPrompt() || len(argv) == 0 {
+		return argv
+	}
+	out := make([]string, 0, len(argv)+2)
+	out = append(out, argv[0], "-o", "BatchMode=yes")
+	return append(out, argv[1:]...)
+}
+
+// smallRoutingSettled tells a waiting parallel-rsync stage that native-small
+// will not reroute any more tasks to it. It is idempotent and a no-op when
+// stages do not overlap.
+func (e *Executor) smallRoutingSettled() {
+	if ov := e.overlap; ov != nil {
+		ov.smallRoutedOnce.Do(func() { close(ov.smallRouted) })
+	}
+}
+
+// smallFileSlots returns how many rsync batches parallel-rsync may run at
+// once (at most want) and the function that returns slots to the budget.
+// Sequential runs keep want and need no budget.
+func (e *Executor) smallFileSlots(ctx context.Context, want int) (int, func(int), error) {
+	ov := e.overlap
+	if ov == nil {
+		return want, func(int) {}, nil
+	}
+	have := ov.takeSmallReservation()
+	if have > want {
+		ov.budget.release(have - want)
+		have = want
+	}
+	if have == 0 && want > 0 {
+		// No reservation (the tasks were rerouted here after planning):
+		// wait for one slot and take what else is free.
+		if err := ov.budget.acquire(ctx); err != nil {
+			return 0, nil, err
+		}
+		have = 1 + ov.budget.tryAcquire(want-1)
+	}
+	return have, ov.budget.release, nil
+}
+
+// planOverlap decides whether the new-file stages may overlap and sets up
+// the shared state. It returns nil (sequential) when fewer than two of them
+// have work, when the budget cannot give every stage a connection, or when
+// the prompt-safety rule is not met.
+func (e *Executor) planOverlap(ctx context.Context) *overlapRun {
+	if e.forceSequential {
+		return nil
+	}
+	small := len(e.pendingTasks(state.BackendFPSync))
+	sftpSmall := len(e.pendingTasks(state.BackendSFTP))
+	large := len(e.pendingTasks(state.BackendMSCP))
+	withWork := btoi(small > 0) + btoi(sftpSmall > 0) + btoi(large > 0)
+	if withWork < 2 {
+		return nil
+	}
+	jobs, streams := max(e.run.Config.Jobs, 1), max(e.run.Config.Streams, 1)
+	limit := overlapBudget(jobs, streams)
+	natives := btoi(sftpSmall > 0) + btoi(large > 0)
+	reserve := 0
+	if small > 0 {
+		// Leave at least one slot for each native pool.
+		reserve = min(min(small, jobs), limit-natives)
+		if reserve < 1 {
+			e.logf("stages: a budget of %d connection(s) cannot run %d stages at once; running them one after another", limit, withWork)
+			return nil
+		}
+	}
+	noPrompt := false
+	if e.effectiveTransport() == "ssh" {
+		if err := e.probeNoPrompt(ctx); err != nil {
+			if ctx.Err() == nil {
+				e.logf("stages: ssh may need interactive input (BatchMode probe failed); running transfer stages one after another")
+			}
+			return nil
+		}
+		noPrompt = true
+	}
+	ov := &overlapRun{
+		budget:      newConnBudget(limit),
+		noPrompt:    noPrompt,
+		smallRouted: make(chan struct{}),
+	}
+	ov.smallReserved = ov.budget.tryAcquire(reserve)
+	return ov
+}
+
+// probeNoPrompt runs the BatchMode no-op probe. Its stderr is never shown:
+// a failure only selects the sequential order.
+func (e *Executor) probeNoPrompt(ctx context.Context) error {
+	argv, err := discovery.NoPromptProbeCommandProgPort(e.progs.ssh(), e.destTarget(), e.run.Config.IPv6, e.sshPort())
+	if err != nil {
+		return err
+	}
+	var stderr strings.Builder
+	return e.withConnection(func() error {
+		return process.Run(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: e.cfg.Env, Stderr: &stderr})
+	})
+}
+
+// newFileStages lists the overlap group in canonical order. native-small
+// comes first because it may reroute files to parallel-rsync.
+func (e *Executor) newFileStages() []transferStage {
+	return []transferStage{
+		{"native-small", state.BackendSFTP, e.nativeSmallStage},
+		{"parallel-rsync", state.BackendFPSync, e.smallFileStage},
+		{"native-large", state.BackendMSCP, e.nativeLargeStage},
+	}
+}
+
+// runNewFileStages runs the overlap group, concurrently when planOverlap
+// allows it and one after another otherwise. Results are in canonical order
+// whatever the completion order. A sequential run stops at the first stage
+// that returns because the context ended, like the historical loop.
+func (e *Executor) runNewFileStages(ctx context.Context) []stageResult {
+	stages := e.newFileStages()
+	ov := e.planOverlap(ctx)
+	if ov == nil {
+		var out []stageResult
+		for _, st := range stages {
+			e.progressPhase(st.name)
+			e.hook(st.name, "start")
+			err := e.runStageWithAuthRetry(ctx, st.name, st.fn)
+			e.hook(st.name, "end")
+			out = append(out, stageResult{st.name, err})
+			if err != nil && ctx.Err() != nil {
+				break
+			}
+		}
+		return out
+	}
+
+	var active []string
+	for _, st := range stages {
+		if len(e.pendingTasks(st.backend)) > 0 {
+			active = append(active, st.name)
+		}
+	}
+	e.logf("stages: running %s at the same time within %d connection(s)", strings.Join(active, ", "), ov.budget.limit)
+	e.progressPhase(strings.Join(active, "+"))
+
+	e.overlap = ov
+	results := make([]stageResult, len(stages))
+	var wg sync.WaitGroup
+	for i, st := range stages {
+		results[i].name = st.name
+		wg.Add(1)
+		go func(i int, st transferStage) {
+			defer wg.Done()
+			switch st.backend {
+			case state.BackendFPSync:
+				select {
+				case <-ov.smallRouted:
+				case <-ctx.Done():
+				}
+				// Slots it never claimed (no work, or an early return)
+				// go back to the native pools.
+				defer func() { ov.budget.release(ov.takeSmallReservation()) }()
+			case state.BackendSFTP:
+				defer e.smallRoutingSettled()
+			}
+			e.hook(st.name, "start")
+			// No interactive retry while stages overlap; see
+			// retryAuthFailedStages.
+			results[i].err = st.fn(ctx)
+			e.hook(st.name, "end")
+		}(i, st)
+	}
+	wg.Wait()
+	e.overlap = nil
+	e.retryAuthFailedStages(ctx, stages, results)
+	return results
+}
+
+// retryAuthFailedStages is the overlap counterpart of runStageWithAuthRetry.
+// It runs after every overlapping stage returned, so at most one prompt is
+// ever shown and no retry runs next to another stage: one prompt covers
+// every stage that failed authentication, and those stages are then retried
+// one at a time in canonical order with the historical (sequential, possibly
+// prompting) connection behavior.
+func (e *Executor) retryAuthFailedStages(ctx context.Context, stages []transferStage, results []stageResult) {
+	if e.cfg.AuthRetry > 0 && e.cfg.Prompt != nil {
+		for attempt := 1; attempt <= authRetryLimit && ctx.Err() == nil; attempt++ {
+			var failed []int
+			for i, r := range results {
+				if isAuthFailure(r.err) {
+					failed = append(failed, i)
+				}
+			}
+			if len(failed) == 0 {
+				break
+			}
+			for _, i := range failed {
+				e.warnf("%s stage: ssh authentication failed: %v", results[i].name, results[i].err)
+			}
+			ok, perr := e.cfg.Prompt("renew your SSH credentials (for example re-run ssh-add or issue a fresh certificate), then confirm to retry")
+			if perr != nil || !ok {
+				break
+			}
+			e.revertAuthFailedTasks()
+			for _, i := range failed {
+				if ctx.Err() != nil {
+					break
+				}
+				e.logf("%s stage: retrying after re-authentication (attempt %d/%d)", results[i].name, attempt, authRetryLimit)
+				e.progressPhase(results[i].name)
+				e.hook(results[i].name, "retry")
+				results[i].err = stages[i].fn(ctx)
+			}
+		}
+	}
+	for i := range results {
+		results[i].err = withResumeHint(results[i].err)
+	}
+}
+
+// withResumeHint adds the resume advice to an authentication failure that
+// is left after any retries.
+func withResumeHint(err error) error {
+	if err != nil && isAuthFailure(err) {
+		return fmt.Errorf("%w (re-authenticate, then run 'catsync resume' to continue)", err)
+	}
+	return err
+}

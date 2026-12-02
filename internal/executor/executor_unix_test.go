@@ -22,6 +22,7 @@ import (
 
 	"github.com/dotfrankruan/CatSync/internal/backend"
 	"github.com/dotfrankruan/CatSync/internal/backend/multistream"
+	"github.com/dotfrankruan/CatSync/internal/discovery"
 	"github.com/dotfrankruan/CatSync/internal/epochtime"
 	"github.com/dotfrankruan/CatSync/internal/state"
 	"github.com/dotfrankruan/CatSync/internal/target"
@@ -48,6 +49,9 @@ type harness struct {
 	logPath   string
 	progs     map[string]string
 	remoteDir string
+	// probeFails makes the mock ssh reject the BatchMode no-prompt probe,
+	// as a configuration that needs a password or passphrase would.
+	probeFails bool
 }
 
 func newHarness(t *testing.T) *harness {
@@ -154,8 +158,14 @@ func (h *harness) writeScript(tool, config string) {
 	// ssh invocation before any transfer. Every mock ssh accepts that
 	// precondition by default; tests that exercise its failure use a more
 	// specific script.
+	// The BatchMode no-prompt probe that lets transfer stages overlap
+	// succeeds by default too.
 	if tool == "ssh" {
-		config = "match=[ -L \nexit=0\n---\n" + config
+		probeExit := "0"
+		if h.probeFails {
+			probeExit = "255"
+		}
+		config = "match=[ -L \nexit=0\n---\nmatch=" + discovery.NoPromptProbeCommand + "\nexit=" + probeExit + "\n---\n" + config
 	}
 	dir := filepath.Join(h.scriptDir, tool)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -370,9 +380,17 @@ func TestSyncAutoFreshDest(t *testing.T) {
 	if !fiFinal.ModTime().Equal(fiSrc.ModTime()) {
 		t.Errorf("final mtime = %v, want source mtime %v", fiFinal.ModTime(), fiSrc.ModTime())
 	}
-	// SFTP sessions happened: the hardlink probe plus the transfer pool.
-	if got := len(sftpSessionInvocations(invs)); got < 2 {
-		t.Errorf("sftp sessions = %d, want at least 2 (probe + transfer)", got)
+	// SFTP sessions happened. The small-file and large-file stages overlap
+	// here (the no-prompt probe succeeds), so the pool skips its own
+	// BatchMode probe and every session carries BatchMode.
+	sessions := sftpSessionInvocations(invs)
+	if len(sessions) < 1 {
+		t.Errorf("sftp sessions = %d, want at least 1", len(sessions))
+	}
+	for _, inv := range sessions {
+		if !hasBatchMode(inv.Args) {
+			t.Errorf("sftp session %q lacks BatchMode while stages overlap", inv.Args)
+		}
 	}
 	// The remote temp was cleaned after completion.
 	entries, err := os.ReadDir(h.remoteDir)
@@ -753,8 +771,8 @@ stdout_file=`+post+`
 	}
 	// No double writers: the destination path of the native file is only
 	// in the native stage, and the conservative rsync only got big-mod.
-	if got := len(sftpSessionInvocations(invs)); got < 2 {
-		t.Errorf("sftp sessions = %d, want at least 2", got)
+	if got := len(sftpSessionInvocations(invs)); got < 1 {
+		t.Errorf("sftp sessions = %d, want at least 1", got)
 	}
 }
 
@@ -3677,24 +3695,30 @@ func TestMirrorRefusesSingleFileSource(t *testing.T) {
 // file with many streams is not inflated by --jobs.
 func TestConnectionPeak(t *testing.T) {
 	cases := []struct {
-		name                       string
-		large, small, conservative int
-		jobs, streams, wantPeak    int
+		name                                  string
+		large, sftpSmall, small, conservative int
+		jobs, streams, wantPeak               int
 	}{
-		{"single large file 32 streams", 1, 0, 0, 4, 32, 32},
-		{"two large files 32 streams", 2, 0, 0, 4, 32, 64},
+		{"single large file 32 streams", 1, 0, 0, 0, 4, 32, 32},
+		{"two large files 32 streams", 2, 0, 0, 0, 4, 32, 64},
 		// The native stage shares one pool capped at MaxSFTPStreams.
-		{"three large files 32 streams", 3, 0, 0, 4, 32, 64},
-		{"wide tree 16x16", 100, 0, 0, 16, 16, 64},
-		{"large bounded by jobs", 10, 0, 0, 2, 8, 16},
-		{"small-file only", 0, 100, 0, 8, 64, 8},
-		{"small-only uses jobs", 0, 3, 0, 8, 64, 3},
-		{"conservative only", 0, 0, 5, 4, 16, 4},
-		{"nothing to do", 0, 0, 0, 4, 4, 0},
+		{"three large files 32 streams", 3, 0, 0, 0, 4, 32, 64},
+		{"wide tree 16x16", 100, 0, 0, 0, 16, 16, 64},
+		{"large bounded by jobs", 10, 0, 0, 0, 2, 8, 16},
+		{"small-file only", 0, 0, 100, 0, 8, 64, 8},
+		{"small-only uses jobs", 0, 0, 3, 0, 8, 64, 3},
+		{"conservative only", 0, 0, 0, 5, 4, 16, 4},
+		{"nothing to do", 0, 0, 0, 0, 4, 4, 0},
+		// Overlapping new-file stages add up within min(jobs × streams, 64).
+		{"large and small overlap", 1, 0, 100, 0, 4, 4, 8},
+		{"overlap held to jobs × streams", 10, 0, 100, 0, 4, 4, 16},
+		{"overlap capped at 64", 100, 0, 100, 0, 16, 16, 64},
+		{"native small and large overlap", 1, 10, 0, 0, 4, 2, 6},
+		{"conservative runs alone", 1, 0, 0, 9, 8, 1, 8},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := connectionPeak(tc.large, tc.small, tc.conservative, tc.jobs, tc.streams); got != tc.wantPeak {
+			if got := connectionPeak(tc.large, tc.sftpSmall, tc.small, tc.conservative, tc.jobs, tc.streams); got != tc.wantPeak {
 				t.Errorf("peak = %d, want %d", got, tc.wantPeak)
 			}
 		})

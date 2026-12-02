@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/dotfrankruan/CatSync/internal/backend"
 	"github.com/dotfrankruan/CatSync/internal/backend/rsync"
@@ -188,6 +189,25 @@ func (e *Executor) smallFileStage(ctx context.Context) error {
 	if jobs > len(batches) {
 		jobs = len(batches)
 	}
+	// While stages overlap, the batches run in slots of the shared
+	// connection budget; slots this stage no longer needs (its last batches
+	// are running) go back to the native pools at once.
+	jobs, releaseSlots, err := e.smallFileSlots(ctx, jobs)
+	if err != nil {
+		// Only cancellation ends the wait; no task was marked running.
+		return err
+	}
+	var slotMu sync.Mutex
+	held := jobs
+	releaseSlot := func(n int) {
+		slotMu.Lock()
+		n = min(n, held)
+		held -= n
+		slotMu.Unlock()
+		releaseSlots(n)
+	}
+	defer releaseSlot(jobs)
+	var launchedAll atomic.Bool
 	e.logf("stage parallel-rsync: %d small file(s), %d batch(es), up to %d concurrent rsync process(es)",
 		len(items), len(batches), jobs)
 
@@ -222,7 +242,12 @@ launch:
 		wg.Add(1)
 		go func(bi int) {
 			defer wg.Done()
-			defer func() { <-sem }()
+			defer func() {
+				<-sem
+				if launchedAll.Load() {
+					releaseSlot(1)
+				}
+			}()
 			results[bi] = e.runSmallBatch(ctx, stageCtx, batches[bi], byPath)
 			if results[bi].err != nil {
 				// First failure wins: cancel the rest of the stage.
@@ -230,6 +255,7 @@ launch:
 			}
 		}(bi)
 	}
+	launchedAll.Store(true)
 	wg.Wait()
 
 	// Deterministic aggregation: report batch diagnostics in batch order,
@@ -370,6 +396,8 @@ func (e *Executor) runSmallBatch(ctx, stageCtx context.Context, batch partition.
 		Stderr:        &stderr,
 		Progress:      e.addProgress,
 	}
+	// Overlapping stages: rsync's ssh must fail rather than prompt.
+	cfg.SSH.BatchMode = e.overlapNoPrompt()
 	if err := e.withConnection(func() error { return cfg.Run(stageCtx) }); err != nil {
 		out.stderr = stderr.String()
 		if stageCtx.Err() != nil {
