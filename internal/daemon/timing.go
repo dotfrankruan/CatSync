@@ -2,12 +2,9 @@ package daemon
 
 import (
 	"encoding/json"
-	"errors"
 	"os"
 	"sync"
 	"time"
-
-	"github.com/dotfrankruan/CatSync/internal/daemon/protocol"
 )
 
 // timingRecorder is an opt-in, benchmark-only diagnostic. Setting
@@ -35,6 +32,7 @@ type timingEvent struct {
 	DurationUS *int64 `json:"duration_us,omitempty"` // dial + handshake (TCP) or stream open (QUIC)
 	Resumed    *bool  `json:"resumed,omitempty"`     // TLS 1.3 PSK resumption; always false for QUIC
 	Error      string `json:"error,omitempty"`       // protocol error code when the dial failed
+	Reason     string `json:"reason,omitempty"`      // failure class, see the dialReason constants
 }
 
 // Data-dial timing event name and channel labels.
@@ -77,8 +75,9 @@ func (r *timingRecorder) event(name string) {
 
 // dataDial records one data connection (TCP) or data stream (QUIC) setup:
 // its transport, channel, duration, and whether TLS resumed. err, when not
-// nil, is reduced to its protocol error code; no addresses or messages are
-// written.
+// nil, is reduced to its protocol error code and failure reason (for
+// example peer_closed, cancelled, or pin_mismatch); no addresses or
+// messages are written.
 func (r *timingRecorder) dataDial(transport, channel string, d time.Duration, resumed bool, err error) {
 	if r == nil {
 		return
@@ -89,11 +88,7 @@ func (r *timingRecorder) dataDial(transport, channel string, d time.Duration, re
 		Transport: transport, Channel: channel, DurationUS: &us, Resumed: &resumed,
 	}
 	if err != nil {
-		ev.Error = "dial_failed"
-		var pe *protocol.Error
-		if errors.As(err, &pe) && pe.Code != "" {
-			ev.Error = pe.Code
-		}
+		ev.Error, ev.Reason = dialFailureClass(err)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

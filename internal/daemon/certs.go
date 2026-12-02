@@ -240,6 +240,15 @@ func serverTLSConfig(server *certPair, clientCert *x509.Certificate, protos []st
 	}
 }
 
+// quicListenerTLSConfig is the QUIC listener's TLS configuration: plain
+// serverTLSConfig, so no session tickets. A QUIC ticket could carry 0-RTT
+// (crypto/tls only supports early data for QUIC), and the run's single
+// QUIC connection gains nothing from resumption. TestQUICListenerIssuesNoTickets
+// checks this against the real listener.
+func quicListenerTLSConfig(server *certPair, clientCert *x509.Certificate, protos []string) *tls.Config {
+	return serverTLSConfig(server, clientCert, protos)
+}
+
 // resumableServerTLSConfig is serverTLSConfig with TLS 1.3 PSK session
 // resumption enabled, for the TCP data plane where every SFTP stream, exec
 // channel, and RPC connection is its own TLS connection. Resumption skips the

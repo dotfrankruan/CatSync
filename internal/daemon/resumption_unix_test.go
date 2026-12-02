@@ -6,12 +6,21 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
+	"io"
+	"net"
 	"net/http/httptrace"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"github.com/dotfrankruan/CatSync/internal/daemon/protocol"
 )
 
 // startTimedServer enables CATSYNC_BENCH_TIMING for the client bootstrap and
@@ -171,26 +180,264 @@ func TestRPCKeepAliveReusesPinnedConnectionAndDrains(t *testing.T) {
 	}
 }
 
-// The server's idle monitor closes a silent keep-alive connection (test
-// IdleTimeout is 2s). The next RPC must still succeed: the client either saw
-// the close or replays the idempotent request on a fresh connection.
+// staleGateConn makes the keep-alive race deterministic on the client side.
+// Once armed, a failed Read (the server's close arriving on net/http's
+// background read) is held back until the client has written its next
+// request, so the transport reuses the connection the server already
+// closed, writes the whole request, and only then sees EOF. That is exactly
+// the case net/http retries only for replayable requests.
+type staleGateConn struct {
+	net.Conn
+	armed     atomic.Bool
+	readFail  chan struct{} // closed when the held Read failed
+	wrote     chan struct{} // closed by the first Write after the failure
+	failOnce  sync.Once
+	wroteOnce sync.Once
+	heldWrite atomic.Bool
+}
+
+func newStaleGateConn(c net.Conn) *staleGateConn {
+	return &staleGateConn{Conn: c, readFail: make(chan struct{}), wrote: make(chan struct{})}
+}
+
+func (g *staleGateConn) Read(p []byte) (int, error) {
+	n, err := g.Conn.Read(p)
+	if err != nil && g.armed.Load() {
+		g.failOnce.Do(func() { close(g.readFail) })
+		select {
+		case <-g.wrote:
+		case <-time.After(10 * time.Second):
+		}
+	}
+	return n, err
+}
+
+func (g *staleGateConn) Write(p []byte) (int, error) {
+	n, err := g.Conn.Write(p)
+	select {
+	case <-g.readFail:
+		g.heldWrite.Store(true)
+		g.wroteOnce.Do(func() { close(g.wrote) })
+	default:
+	}
+	return n, err
+}
+
+// The server's idle monitor (test IdleTimeout 2s) really closes the idle
+// keep-alive connection; staleGateConn keeps the client from noticing until
+// it has sent the next request on it. Each RPC kind must survive by
+// replaying on a fresh connection. Without the replay marker on these
+// routes the call fails, so this test pins markReplayable.
 func TestRPCSurvivesServerClosingIdleKeepAlive(t *testing.T) {
-	ts := startTestServer(t, nil)
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "a.txt"), "alpha")
+	for _, tc := range []struct {
+		name string
+		call func(context.Context, *Client) error
+	}{
+		{"post", func(ctx context.Context, c *Client) error { _, err := c.Stat(ctx, root); return err }},
+		{"stream", func(ctx context.Context, c *Client) error {
+			_, err := c.Hash(ctx, []string{filepath.Join(root, "a.txt")})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := startTestServer(t, nil)
+			c := ts.client
+			var (
+				mu    sync.Mutex
+				gates []*staleGateConn
+			)
+			c.http.CloseIdleConnections()
+			c.http = newRPCHTTPClient(func(ctx context.Context) (net.Conn, error) {
+				conn, err := c.dialData(ctx, c.httpTLS, protocol.ALPNHTTP)
+				if err != nil {
+					return nil, err
+				}
+				g := newStaleGateConn(conn)
+				mu.Lock()
+				gates = append(gates, g)
+				mu.Unlock()
+				return g, nil
+			})
+			if err := tc.call(context.Background(), c); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			if len(gates) != 1 {
+				t.Fatalf("connections = %d, want 1", len(gates))
+			}
+			stale := gates[0]
+			mu.Unlock()
+			stale.armed.Store(true)
+			select {
+			case <-stale.readFail:
+			case <-time.After(10 * time.Second):
+				t.Fatal("server did not close the idle keep-alive connection")
+			}
+			var tr rpcTrace
+			if err := tc.call(tr.ctx(), c); err != nil {
+				t.Fatalf("rpc on a connection the server closed: %v", err)
+			}
+			if !stale.heldWrite.Load() {
+				t.Fatal("the request was not written to the stale connection; the race was not exercised")
+			}
+			if tr.reused.Load() != 1 || tr.fresh.Load() != 1 {
+				t.Errorf("connections reused=%d fresh=%d, want one stale reuse and one fresh replay", tr.reused.Load(), tr.fresh.Load())
+			}
+			if code, _ := ts.shutdown(); code != 0 {
+				t.Errorf("exit = %d", code)
+			}
+		})
+	}
+}
+
+// Idle keep-alive RPC connections must not use up MaxConns: the server
+// evicts them before refusing a data connection. With MaxConns 3, a burst
+// of concurrent RPCs leaves idle connections behind (one pooled, others
+// closing), yet three SFTP streams still open. A fourth is a real capacity
+// refusal and must be reported as such, not as TLS_PEER_MISMATCH.
+func TestIdleRPCConnectionsDoNotExhaustMaxConns(t *testing.T) {
+	sftpPath := ResolveSFTPPath("")
+	if sftpPath == "" {
+		t.Skip("sftp-server is not installed")
+	}
+	const maxConns = 3
+	ts, timingPath := startTimedServer(t, func(cfg *ServerConfig) {
+		cfg.SFTPPath = sftpPath
+		cfg.Limits.MaxConns = maxConns
+	}, nil)
 	c := ts.client
-	if _, err := c.Stat(context.Background(), "/"); err != nil {
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	// maxConns-1: the bootstrap probe connection may still be registered
+	// for a moment, and a fresh RPC connection is not evictable.
+	errs := make(chan error, maxConns)
+	for i := 0; i < maxConns-1; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := c.Stat(ctx, "/")
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent stat: %v", err)
+		}
+	}
+	// One more sequential RPC so an idle keep-alive connection is certain.
+	if _, err := c.Stat(ctx, "/"); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(3 * time.Second)
-	var tr rpcTrace
-	if _, err := c.Stat(tr.ctx(), "/"); err != nil {
-		t.Fatalf("rpc after server idle close: %v", err)
+	var streams []io.Closer
+	defer func() {
+		for _, s := range streams {
+			_ = s.Close()
+		}
+	}()
+	for i := 0; i < maxConns; i++ {
+		conn, err := c.DialSFTP(ctx)
+		if err != nil {
+			t.Fatalf("DialSFTP %d with idle RPC connections at MaxConns %d: %v", i, maxConns, err)
+		}
+		sc, err := newTestSFTPClient(conn)
+		if err != nil {
+			t.Fatalf("sftp %d: %v", i, err)
+		}
+		streams = append(streams, sc, conn)
 	}
-	if tr.fresh.Load() == 0 {
-		t.Error("expected a fresh connection after the server closed the idle one")
+	_, err := c.DialSFTP(ctx)
+	if err == nil {
+		t.Fatal("DialSFTP beyond MaxConns succeeded")
+	}
+	var pe *protocol.Error
+	if !errors.As(err, &pe) || pe.Code != protocol.CodeControlChannelLost || !strings.Contains(pe.Message, "--max-conns") {
+		t.Fatalf("over-capacity DialSFTP = %v, want %s naming --max-conns", err, protocol.CodeControlChannelLost)
+	}
+	for _, s := range streams {
+		_ = s.Close()
+	}
+	streams = nil
+	// With the streams gone, RPCs work again. The server releases the
+	// slots as the sftp-server children exit, so allow a short window.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, err := c.Stat(ctx, "/")
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stat after releasing streams: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	if code, _ := ts.shutdown(); code != 0 {
 		t.Errorf("exit = %d", code)
 	}
+	var refused int
+	for _, e := range dataDials(readTimingFile(t, timingPath), dialChannelSFTP) {
+		if e.Error == "" {
+			continue
+		}
+		refused++
+		if e.Error != protocol.CodeControlChannelLost || e.Reason != dialReasonPeerClosed {
+			t.Errorf("refused sftp data_dial = error %q reason %q, want %s/%s", e.Error, e.Reason, protocol.CodeControlChannelLost, dialReasonPeerClosed)
+		}
+	}
+	if refused != 1 {
+		t.Errorf("failed sftp data_dial events = %d, want 1", refused)
+	}
+}
+
+// The QUIC listener must not issue session tickets: QUIC is the only place
+// crypto/tls supports 0-RTT. The test dials the real listener of a running
+// QUIC server with a session cache and requires that no ticket arrives and
+// a second connection does not resume.
+func TestQUICListenerIssuesNoTickets(t *testing.T) {
+	ts := startTestServerQUIC(t, nil)
+	c := bootstrapQUIC(t, ts)
+	cache := &recordingSessionCache{ClientSessionCache: newClientSessionCache()}
+	cfg := c.quicTLS.Clone()
+	cfg.ClientSessionCache = cache
+	for i := 0; i < 2; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		qc, err := quic.DialAddr(ctx, c.dialAddr, cfg, &quic.Config{HandshakeIdleTimeout: 5 * time.Second})
+		cancel()
+		if err != nil {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		if qc.ConnectionState().TLS.DidResume {
+			t.Errorf("QUIC dial %d resumed a TLS session", i)
+		}
+		// Tickets travel right after the handshake; wait for the
+		// server's close of this extra connection, which comes later.
+		select {
+		case <-qc.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+		_ = qc.CloseWithError(0, "")
+	}
+	if n := cache.puts.Load(); n != 0 {
+		t.Errorf("QUIC listener issued %d session ticket(s)", n)
+	}
+	if code, _ := ts.shutdown(); code != 0 {
+		t.Errorf("exit = %d", code)
+	}
+}
+
+type recordingSessionCache struct {
+	tls.ClientSessionCache
+	puts atomic.Int64
+}
+
+func (r *recordingSessionCache) Put(key string, cs *tls.ClientSessionState) {
+	if cs != nil {
+		r.puts.Add(1)
+	}
+	r.ClientSessionCache.Put(key, cs)
 }
 
 // After handoff the heartbeat RPC is the only liveness authority. With

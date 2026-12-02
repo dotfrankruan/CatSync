@@ -19,8 +19,10 @@ import (
 )
 
 // httpServerIdleTimeout closes keep-alive RPC connections that carry no
-// request for this long. The client retires idle connections sooner
-// (rpcIdleConnTimeout) so it rarely sends on a connection being closed.
+// request for this long. The client retires idle connections after half of
+// this (rpcIdleConnTimeout). The idle monitor (--idle-timeout), MaxConns
+// eviction (admit), and DRAINING can close an idle connection sooner; see
+// rpcIdleConnTimeout for how the client handles that.
 const httpServerIdleTimeout = 60 * time.Second
 
 // ServerConfig is one one-shot server invocation.
@@ -158,6 +160,9 @@ type counters struct {
 	execActive   atomic.Int64
 	children     atomic.Int64
 	alpnRejected atomic.Int64
+	// rpcIdleEvicted counts idle keep-alive RPC connections closed to admit
+	// a new connection at the MaxConns cap.
+	rpcIdleEvicted atomic.Int64
 }
 
 // server is one serving listener after bootstrap.
@@ -288,7 +293,7 @@ func Serve(ctx context.Context, cfg ServerConfig) int {
 			}
 			qcfg.Tracer = tracer
 		}
-		quicLn, err = quic.ListenAddr(cfg.Listen, serverTLSConfig(serverPair, clientCert, quicProtos), qcfg)
+		quicLn, err = quic.ListenAddr(cfg.Listen, quicListenerTLSConfig(serverPair, clientCert, quicProtos), qcfg)
 		if err != nil {
 			return bootstrapFailure(writer, logf, protocol.NewError(protocol.CodePortInUse, "listen quic %s: %v", cfg.Listen, err))
 		}
@@ -357,6 +362,7 @@ func Serve(ctx context.Context, cfg ServerConfig) int {
 			Handler:           srv.httpHandler(),
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       httpServerIdleTimeout,
+			ConnState:         trackRPCConnState,
 		}
 		go func() {
 			if err := srv.http.Serve(srv.httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
@@ -492,19 +498,10 @@ func (s *server) acceptLoop(logf func(string, ...any)) {
 
 // handleConn performs the TLS handshake, enforces ALPN, then dispatches.
 func (s *server) handleConn(conn net.Conn) {
-	if s.atCapacity() {
+	if !s.admit(conn) {
 		_ = conn.Close()
 		return
 	}
-	select {
-	case s.pendingSem <- struct{}{}:
-	default:
-		_ = conn.Close()
-		return
-	}
-	s.mu.Lock()
-	s.pending[conn] = struct{}{}
-	s.mu.Unlock()
 	releasePending := func() {
 		s.mu.Lock()
 		delete(s.pending, conn)
@@ -587,7 +584,73 @@ func (s *server) runSFTPChild(conn io.ReadWriter) {
 func (s *server) atCapacity() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.atCapacityLocked()
+}
+
+func (s *server) atCapacityLocked() bool {
 	return len(s.conns)+len(s.pending) >= s.cfg.Limits.MaxConns
+}
+
+// admit registers a just-accepted connection as a pending handshake, or
+// reports false when it must be dropped. It takes a pending-handshake slot
+// first, then checks the global MaxConns budget. When that budget is full,
+// the least recently used idle keep-alive RPC connection is closed to make
+// room, so idle RPC connections never block an SFTP, exec, or RPC dial.
+// Only connections whose HTTP state is idle are evicted, never one with a
+// request in progress, nor SFTP or exec connections. If the client is
+// sending a request on the evicted connection at that moment, it sees the
+// keep-alive race and retries replay-safe routes (rpc_replay.go).
+func (s *server) admit(conn net.Conn) bool {
+	select {
+	case s.pendingSem <- struct{}{}:
+	default:
+		return false
+	}
+	var victim *trackedConn
+	s.mu.Lock()
+	if s.atCapacityLocked() {
+		victim = s.idleRPCConnLocked()
+		if victim == nil {
+			s.mu.Unlock()
+			<-s.pendingSem
+			return false
+		}
+		// Unregister now so the slot is free before the close completes
+		// and no concurrent admit picks the same victim.
+		delete(s.conns, victim)
+	}
+	s.pending[conn] = struct{}{}
+	s.mu.Unlock()
+	if victim != nil {
+		s.counters.rpcIdleEvicted.Add(1)
+		_ = victim.Close()
+	}
+	return true
+}
+
+// idleRPCConnLocked returns the least recently active idle keep-alive RPC
+// connection, or nil. s.mu must be held.
+func (s *server) idleRPCConnLocked() *trackedConn {
+	var victim *trackedConn
+	for c := range s.conns {
+		if !c.rpcIdle.Load() {
+			continue
+		}
+		if victim == nil || c.lastActive.Load() < victim.lastActive.Load() {
+			victim = c
+		}
+	}
+	return victim
+}
+
+// trackRPCConnState is the http.Server ConnState hook. It marks a tracked
+// RPC connection evictable only while net/http reports it idle between
+// requests; trackedConn.Read clears the mark as soon as request bytes
+// arrive, before net/http reports StateActive.
+func trackRPCConnState(c net.Conn, state http.ConnState) {
+	if tc, ok := c.(*trackedConn); ok {
+		tc.rpcIdle.Store(state == http.StateIdle)
+	}
 }
 
 // shutdown performs the DRAINING sequence in the documented order and closes
@@ -799,6 +862,10 @@ type trackedConn struct {
 	net.Conn
 	srv        *server
 	lastActive atomic.Int64
+	// rpcIdle is true while an HTTP RPC connection sits idle between
+	// requests (see trackRPCConnState); only such connections are evicted
+	// at the MaxConns cap.
+	rpcIdle atomic.Bool
 }
 
 func newTrackedConn(c net.Conn, s *server) *trackedConn {
@@ -812,6 +879,9 @@ func newTrackedConn(c net.Conn, s *server) *trackedConn {
 
 func (t *trackedConn) Read(p []byte) (int, error) {
 	n, err := t.Conn.Read(p)
+	if n > 0 {
+		t.rpcIdle.Store(false)
+	}
 	t.lastActive.Store(time.Now().UnixNano())
 	return n, err
 }

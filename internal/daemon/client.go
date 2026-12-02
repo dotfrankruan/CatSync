@@ -307,6 +307,7 @@ type Client struct {
 	stderr io.Writer
 
 	detached    atomic.Bool
+	closing     atomic.Bool // set when Close begins; labels late dial failures
 	sshDetachCh chan struct{}
 	heartbeat   time.Duration
 	timing      *timingRecorder
@@ -706,15 +707,38 @@ func (c *Client) startBackground(cfg BootstrapConfig) {
 
 const (
 	// rpcIdleConnTimeout is how long the client keeps an idle pinned RPC
-	// connection. It is half the server's HTTP idle timeout, so in the
-	// default configuration the client always retires a connection before
-	// the server would close it under a request.
+	// connection: half the server's http.Server IdleTimeout. The server
+	// can still close an idle connection first: its idle monitor closes
+	// any connection silent for --idle-timeout (15 min by default, but any
+	// value, and catsyncd does not advertise it), it evicts idle RPC
+	// connections when MaxConns is full, and DRAINING closes everything.
+	// Each of these is the keep-alive race described on newRPCHTTPClient.
 	rpcIdleConnTimeout = httpServerIdleTimeout / 2
-	// rpcMaxIdleConns bounds idle pinned RPC connections per run. Bursts of
-	// concurrent RPCs beyond this still work; the extra connections close
-	// after their response.
-	rpcMaxIdleConns = 8
+	// rpcMaxIdleConns bounds idle pinned RPC connections per run to one.
+	// Most RPCs are sequential (manifest, mkdir, hash, handoff, heartbeat,
+	// bye). The per-file SFTP helpers (mtime, samefile, stat) can run up
+	// to --jobs at once; connections beyond the first close after their
+	// response, as every RPC connection did before keep-alive. One idle
+	// connection keeps the server-side footprint of keep-alive to one
+	// MaxConns slot, which the server can also evict.
+	rpcMaxIdleConns = 1
 )
+
+// RPCConnBudget is the number of global connection slots (the server's
+// MaxConns) a direct-TCP client can need for control RPCs on top of its
+// SFTP and exec connections, for a transfer with the given --jobs: one
+// in-flight per-file RPC (stat, samefile, mtime) per job while other jobs
+// hold their streams, plus one for the sequential control RPCs and the
+// detached heartbeat, which is also the keep-alive connection
+// (rpcMaxIdleConns). Each RPC connection beyond these is idle and the
+// server evicts it at the cap. The executor adds this to its pre-flight
+// MaxConns check.
+func RPCConnBudget(jobs int) int {
+	if jobs < 1 {
+		jobs = 1
+	}
+	return jobs + rpcMaxIdleConns
+}
 
 // newRPCHTTPClient builds the HTTP/1.1 RPC client for the TCP data plane.
 //
@@ -727,17 +751,18 @@ const (
 //   - Liveness ("control channel silent") is driven by SSH pings or, after
 //     handoff, by the heartbeat RPC handler, never by connection activity,
 //     so a reused connection cannot keep a dead session alive.
-//   - Idle connections still count toward MaxConns and are closed by the
-//     server's idle monitor and HTTP idle timeout; the client retires them
-//     first (rpcIdleConnTimeout) and closes them in cleanup.
+//   - At most one idle connection is kept (rpcMaxIdleConns). It holds one
+//     MaxConns slot on the server, but the server evicts idle RPC
+//     connections before it refuses a new data connection at the cap
+//     (server.admit), so keep-alive never blocks an SFTP or exec dial.
 //
 // The new failure mode is the keep-alive race: the server closes an idle
-// connection while the client sends a request on it. net/http then retries
-// on a fresh connection only when the request is replayable, which can
-// happen after the whole request was written, so the handler may already
-// have run once. markReplayable therefore marks only the routes
-// rpcReplayPolicy allows; any other route fails with CONTROL_CHANNEL_LOST
-// when the race hits.
+// connection (see rpcIdleConnTimeout) while the client sends a request on
+// it. net/http then retries on a fresh connection only when the request is
+// replayable, which can happen after the whole request was written, so the
+// handler may already have run once. markReplayable therefore marks only
+// the routes rpcReplayPolicy allows; any other route fails with
+// CONTROL_CHANNEL_LOST when the race hits.
 func newRPCHTTPClient(dial func(context.Context) (net.Conn, error)) *http.Client {
 	return &http.Client{Transport: &http.Transport{
 		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
@@ -758,8 +783,24 @@ func (c *Client) dialData(ctx context.Context, cfg *tls.Config, alpn string) (ne
 	if tc, ok := conn.(*tls.Conn); ok && err == nil {
 		resumed = tc.ConnectionState().DidResume
 	}
-	c.timing.dataDial("tcp", alpnChannel(alpn), time.Since(start), resumed, err)
+	c.timing.dataDial("tcp", alpnChannel(alpn), time.Since(start), resumed, c.timingDialErr(err))
 	return conn, err
+}
+
+// timingDialErr relabels a failed dial that raced Close: once Close has
+// begun, the server may already be draining and the client cancels its own
+// background dials, so such a failure is expected and is recorded with
+// reason client_closing. A pin mismatch keeps its reason.
+func (c *Client) timingDialErr(err error) error {
+	if err == nil || !c.closing.Load() {
+		return err
+	}
+	var de *dataDialError
+	if errors.As(err, &de) && de.reason == dialReasonPinMismatch {
+		return err
+	}
+	pe := asProtocolError(err)
+	return &dataDialError{pe: pe, reason: dialReasonClientClosing}
 }
 
 // alpnChannel maps an ALPN to its timing channel label.
@@ -780,16 +821,19 @@ func dialTLS(ctx context.Context, addr string, cfg *tls.Config, want string) (ne
 	d := &net.Dialer{}
 	raw, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil, protocol.NewError(protocol.CodeControlChannelLost, "dial %s: %v", addr, err)
+		return nil, classifyConnectError(ctx, addr, err)
 	}
 	conn := tls.Client(raw, cfg)
 	if err := conn.HandshakeContext(ctx); err != nil {
 		raw.Close()
-		return nil, protocol.NewError(protocol.CodeTLSPeerMismatch, "data connection handshake failed: %v", err)
+		return nil, classifyHandshakeError(ctx, err)
 	}
 	if got := conn.ConnectionState().NegotiatedProtocol; got != want {
 		conn.Close()
-		return nil, protocol.NewError(protocol.CodeTLSPeerMismatch, "data connection negotiated ALPN %q, want %q", got, want)
+		return nil, &dataDialError{
+			pe:     protocol.NewError(protocol.CodeTLSPeerMismatch, "data connection negotiated ALPN %q, want %q", got, want),
+			reason: dialReasonALPNMismatch,
+		}
 	}
 	return conn, nil
 }
@@ -840,6 +884,7 @@ func (c *Client) cleanup() {
 // return the same result. On the normal path it first sends bye and waits
 // (bounded) for the server's drained acknowledgement.
 func (c *Client) Close() error {
+	c.closing.Store(true)
 	c.timing.event("client_close")
 	c.goodbyeOnce.Do(c.sendGoodbye)
 	c.cleanup()
