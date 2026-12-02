@@ -52,9 +52,10 @@ func legacyCheckpointName(ckptDir, rel string) string {
 //
 // All files of the stage share one SFTP session pool (nativePoolSessions):
 // sessions are dialed once per stage, sequentially, and ramp up while the
-// first files already copy; each file leases up to --streams of them and
-// opens its own handles. The hardlink probe and the temp cleanup use pool
-// sessions instead of dialing extra ones.
+// first files already copy; each file leases up to --streams of them,
+// exclusively whenever the pool allows, and opens its own handles. The
+// hardlink probe runs on the pool's first session before anything else is
+// dialed, and the temp cleanup uses pool sessions instead of extra ones.
 func (e *Executor) nativeLargeStage(ctx context.Context) error {
 	if e.run.Config.Direction.Effective() == state.DirectionRemoteToLocal {
 		return e.nativeLargeDownloadStage(ctx)
@@ -130,6 +131,12 @@ func (e *Executor) nativeLargeStage(ctx context.Context) error {
 	}
 	if !hardlinkOK {
 		return e.routeWithoutHardlink(idxs, ckptDir)
+	}
+	// Routing is decided on the pool's first session alone; only now does
+	// the rest of the pool come up (and, for a configuration that needs
+	// input, prompt), before any file starts.
+	if err := e.warmStagePool(ctx, sp, e.tasksAt(idxs)); err != nil {
+		return err
 	}
 	sem := make(chan struct{}, e.run.Config.Jobs)
 	var wg sync.WaitGroup

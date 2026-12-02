@@ -36,7 +36,9 @@ type stagePool struct {
 
 // newStagePool creates the shared pool for a native stage of files tasks
 // using streams sessions per file. No session is dialed until the first
-// lease. The returned pool must be closed with close.
+// lease. The pool is told how many file leases to expect (files, at most
+// --jobs at once), so the first files cannot take the sessions the next
+// ones need. The returned pool must be closed with close.
 func (e *Executor) newStagePool(ctx context.Context, stage string, files, streams int) (*stagePool, error) {
 	sp := &stagePool{stage: stage, rec: benchtiming.Open()}
 	cfg := e.remote.SFTPConfig()
@@ -47,6 +49,7 @@ func (e *Executor) newStagePool(ctx context.Context, stage string, files, stream
 		_ = sp.rec.Close()
 		return nil, err
 	}
+	pool.ExpectLeases(files, max(e.run.Config.Jobs, 1))
 	sp.pool = pool
 	return sp, nil
 }
@@ -66,9 +69,16 @@ func (sp *stagePool) onEvent(e *Executor) func(multistream.SessionEvent) {
 		switch ev.Kind {
 		case multistream.EventDialFailed:
 			// A failed first session fails the files waiting for it, with
-			// the cause; a failed BatchMode probe only selects the eager
-			// (prompting) ramp. Only a ramp failure needs its own report.
-			if ev.Ramp {
+			// the cause. A failed BatchMode probe selects the eager ramp:
+			// say so before it dials, because ssh may now prompt once per
+			// session (before any file starts). A ramp failure only
+			// degrades the pool.
+			switch {
+			case ev.Probe:
+				if rest := sp.pool.Size() - 1; rest > 0 {
+					e.warnf("%s: ssh could not log in without input (%v); opening the other %d SFTP session(s) now, before any file starts, so ssh may ask for a password, passphrase, or security-key touch for each", sp.stage, ev.Err, rest)
+				}
+			case ev.Ramp:
 				e.warnf("%s: could not add SFTP session %d (%v); continuing with fewer sessions", sp.stage, ev.Session, ev.Err)
 			}
 		case multistream.EventSessionLost:
@@ -92,9 +102,11 @@ func (sp *stagePool) close(e *Executor) {
 	_ = sp.rec.Close()
 }
 
-// withClient runs fn on one leased pool session.
+// withClient runs fn on one pool session. It needs only the pool's first
+// session (AcquireFirst), so a routing decision never dials the rest of the
+// pool.
 func (sp *stagePool) withClient(ctx context.Context, fn func(*sftp.Client) error) error {
-	l, err := sp.pool.Acquire(ctx, 1)
+	l, err := sp.pool.AcquireFirst(ctx)
 	if err != nil {
 		return err
 	}
@@ -108,15 +120,17 @@ func (sp *stagePool) withClient(ctx context.Context, fn func(*sftp.Client) error
 	return nil
 }
 
-// warm establishes the pool before any file of the stage starts, so that an
-// ssh configuration that needs input (eager ramp) prompts before per-file
-// progress output begins. Upload stages get the same effect from the
-// hardlink probe, and like a failed probe, a failed first dial fails every
+// warmStagePool readies the pool after the stage's routing decisions and
+// before any file of the stage starts (multistream.SessionPool.Warm): in
+// background mode that is the first session plus the BatchMode probe; in
+// eager mode every session is dialed here, so an ssh configuration that
+// needs input prompts before per-file progress output begins, never while
+// files copy. Like a failed hardlink probe, a failed first dial fails every
 // task of the stage with its cause (checkpoints are kept; the run stays
 // resumable, and an authentication cause still triggers the stage's
 // re-authentication retry).
 func (e *Executor) warmStagePool(ctx context.Context, sp *stagePool, tasks []*state.Task) error {
-	err := sp.withClient(ctx, func(*sftp.Client) error { return nil })
+	err := sp.pool.Warm(ctx)
 	if err == nil {
 		return nil
 	}
@@ -129,9 +143,11 @@ func (e *Executor) warmStagePool(ctx context.Context, sp *stagePool, tasks []*st
 	return fmt.Errorf("%s: cannot open SFTP sessions: %w", sp.stage, err)
 }
 
-// probeHardlinkWith checks, on a pool session instead of a dedicated one,
-// whether the server supports the hardlink@openssh.com extension required
-// for no-clobber publish; the answer and the error semantics are the same.
+// probeHardlinkWith checks, on the pool's first session instead of a
+// dedicated one, whether the server supports the hardlink@openssh.com
+// extension required for no-clobber publish; the answer and the error
+// semantics are the same. It dials no other session, so a stage that falls
+// back to rsync costs one SFTP login (one prompt for a password user).
 func (e *Executor) probeHardlinkWith(ctx context.Context, sp *stagePool) (bool, error) {
 	ok := false
 	err := sp.withClient(ctx, func(c *sftp.Client) error {

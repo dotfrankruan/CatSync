@@ -35,6 +35,24 @@ func TestNativePoolSessions(t *testing.T) {
 	}
 }
 
+// sftpDataSessions counts the mock SFTP sessions that carried at least one
+// READ or WRITE request (recorded under mockexec.EnvSFTPHoldData).
+func (h *harness) sftpDataSessions() int {
+	h.t.Helper()
+	data, err := os.ReadFile(filepath.Join(h.stateDir, "record", mockexec.SFTPDataLog))
+	if err != nil {
+		h.t.Fatalf("sftp data log: %v", err)
+	}
+	n := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var reads, writes int
+		if _, err := fmt.Sscanf(line, "%d %d", &reads, &writes); err == nil && reads+writes > 0 {
+			n++
+		}
+	}
+	return n
+}
+
 func (h *harness) assertSrcEqualsRemote(names ...string) {
 	h.t.Helper()
 	for _, name := range names {
@@ -53,10 +71,13 @@ func (h *harness) assertSrcEqualsRemote(names ...string) {
 }
 
 // TestNativeLargeStageSharesSessionPool: every large file of the stage
-// leases sessions from one shared pool, so the stage dials at most the pool
-// size (min(files, jobs) × streams) — not files × streams plus a probe and a
-// cleanup session per file as before — and the opt-in timing recorder sees
-// the session and first-write events.
+// leases sessions from one shared pool, so the stage dials exactly the pool
+// size (min(files, jobs) × streams; the BatchMode check is one of them) —
+// not files × streams plus a probe and a cleanup session per file as
+// before — every pool session carries data, and the opt-in timing recorder
+// sees the session and first-write events. The mock server holds writes
+// until the first two files have opened their 4 handles, so the ramp
+// always completes first and the counts are exact.
 func TestNativeLargeStageSharesSessionPool(t *testing.T) {
 	timing := filepath.Join(t.TempDir(), "timing.jsonl")
 	t.Setenv(benchtiming.EnvVar, timing)
@@ -65,13 +86,14 @@ func TestNativeLargeStageSharesSessionPool(t *testing.T) {
 	var names []string
 	for i := 0; i < files; i++ {
 		name := fmt.Sprintf("big%d.bin", i)
-		h.writeSrc(name, 256<<10)
+		h.writeSrc(name, 512<<10) // two copy-buffer writes: one per session
 		names = append(names, name)
 	}
 	h.writeScript("ssh", "match=if [ -d\nexit=42\n")
 	cfg := h.configNative()
 	cfg.Verify = state.VerifyNone
 	cfg.Jobs, cfg.Streams = 2, 2
+	cfg.Env = h.nativeEnv(mockexec.EnvSFTPHoldData + "=4")
 	run, err := Sync(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
@@ -81,8 +103,11 @@ func TestNativeLargeStageSharesSessionPool(t *testing.T) {
 	}
 	h.assertSrcEqualsRemote(names...)
 	sessions := len(sftpSessionInvocations(h.invocations()))
-	if pool := nativePoolSessions(files, 2, 2); sessions < 1 || sessions > pool {
-		t.Errorf("sftp sessions = %d, want 1..%d (one shared pool; files×streams would be %d)", sessions, pool, files*2)
+	if pool := nativePoolSessions(files, 2, 2); sessions != pool {
+		t.Errorf("sftp sessions = %d, want %d (one shared pool; files×streams would be %d)", sessions, pool, files*2)
+	}
+	if used := h.sftpDataSessions(); used != 4 {
+		t.Errorf("sessions that carried data = %d, want all 4", used)
 	}
 	// Remote temps were cleaned up through pool sessions.
 	entries, err := os.ReadDir(h.remoteDir)
@@ -121,7 +146,7 @@ func TestNativeLargeDownloadSharesSessionPool(t *testing.T) {
 	for i := 0; i < files; i++ {
 		name := fmt.Sprintf("dl%d.bin", i)
 		p := filepath.Join(h.remoteDir, name)
-		if err := os.WriteFile(p, bytes.Repeat([]byte{byte('a' + i)}, 128<<10), 0o640); err != nil {
+		if err := os.WriteFile(p, bytes.Repeat([]byte{byte('a' + i)}, 512<<10), 0o640); err != nil {
 			t.Fatal(err)
 		}
 		mt := time.Unix(1_700_600_000+int64(i), 0)
@@ -144,6 +169,7 @@ func TestNativeLargeDownloadSharesSessionPool(t *testing.T) {
 	cfg.Backend = state.BackendMSCP
 	cfg.Verify = state.VerifyNone
 	cfg.Jobs, cfg.Streams = 2, 2
+	cfg.Env = h.nativeEnv(mockexec.EnvSFTPHoldData + "=4")
 	run, err := Sync(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
@@ -154,12 +180,104 @@ func TestNativeLargeDownloadSharesSessionPool(t *testing.T) {
 	for i := 0; i < files; i++ {
 		name := fmt.Sprintf("dl%d.bin", i)
 		got, err := os.ReadFile(filepath.Join(h.src, name))
-		if err != nil || !bytes.Equal(got, bytes.Repeat([]byte{byte('a' + i)}, 128<<10)) {
+		if err != nil || !bytes.Equal(got, bytes.Repeat([]byte{byte('a' + i)}, 512<<10)) {
 			t.Errorf("%s content mismatch (%v)", name, err)
 		}
 	}
-	if sessions := len(sftpSessionInvocations(h.invocations())); sessions < 1 || sessions > nativePoolSessions(files, 2, 2) {
-		t.Errorf("sftp sessions = %d, want 1..%d", sessions, nativePoolSessions(files, 2, 2))
+	if sessions := len(sftpSessionInvocations(h.invocations())); sessions != nativePoolSessions(files, 2, 2) {
+		t.Errorf("sftp sessions = %d, want %d", sessions, nativePoolSessions(files, 2, 2))
+	}
+	if used := h.sftpDataSessions(); used != 4 {
+		t.Errorf("sessions that carried data = %d, want all 4", used)
+	}
+}
+
+// TestNativeEagerNoHardlinkDialsOnce is the password-user path on a server
+// without hardlink support: the BatchMode check would be rejected, but
+// routing needs only the pool's first session, so exactly one interactive
+// SFTP login happens (one prompt, as before the shared pool) before the
+// files go to rsync.
+func TestNativeEagerNoHardlinkDialsOnce(t *testing.T) {
+	h := newHarness(t)
+	var records []string
+	for _, name := range []string{"a.bin", "b.bin"} {
+		h.writeSrc(name, 2048)
+		records = append(records, h.newFileRecord(name))
+	}
+	post := h.writeManifest("post", manifestContent(records...))
+	h.scriptSSHFreshDest(post)
+	h.writeScript("rsync", "exit=0")
+	cfg := h.configNative()
+	cfg.Verify = state.VerifyNone
+	cfg.Jobs, cfg.Streams = 2, 4
+	cfg.Env = h.nativeEnv(mockexec.EnvSFTPNoExt+"=1", mockexec.EnvSFTPRejectBatch+"=1")
+	run, err := Sync(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if run.Status != state.StatusCompleted {
+		t.Fatalf("run = %s (%q), want completed via rsync", run.Status, run.Error)
+	}
+	for _, task := range run.Tasks {
+		if task.Backend != state.BackendRsync {
+			t.Errorf("%s backend = %s, want rerouted to rsync", task.Path, task.Backend)
+		}
+	}
+	sessions := sftpSessionInvocations(h.invocations())
+	if len(sessions) != 1 {
+		t.Fatalf("sftp sessions = %d, want exactly 1 (the interactive routing session)", len(sessions))
+	}
+	if hasBatchMode(sessions[0].Args) {
+		t.Errorf("routing session argv = %q, want the user's interactive ssh", sessions[0].Args)
+	}
+}
+
+// TestNativeEagerRampDialsBeforeFiles: when the BatchMode check is
+// rejected (password user), the stage says so and dials every pool session
+// in the foreground before the first file writes, so no prompt can appear
+// once file progress is drawn.
+func TestNativeEagerRampDialsBeforeFiles(t *testing.T) {
+	timing := filepath.Join(t.TempDir(), "timing.jsonl")
+	t.Setenv(benchtiming.EnvVar, timing)
+	h := newHarness(t)
+	names := []string{"a.bin", "b.bin"}
+	for _, n := range names {
+		h.writeSrc(n, 512<<10)
+	}
+	h.writeScript("ssh", "match=if [ -d\nexit=42\n")
+	cfg := h.configNative()
+	cfg.Verify = state.VerifyNone
+	cfg.Jobs, cfg.Streams = 2, 2
+	cfg.Env = h.nativeEnv(mockexec.EnvSFTPRejectBatch + "=1")
+	var stderr bytes.Buffer
+	cfg.Stderr = &stderr
+	run, err := Sync(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if run.Status != state.StatusCompleted {
+		t.Fatalf("run = %s (%q)", run.Status, run.Error)
+	}
+	h.assertSrcEqualsRemote(names...)
+	if !strings.Contains(stderr.String(), "opening the other 3 SFTP session(s) now, before any file starts") {
+		t.Errorf("stderr = %q, want the eager-ramp note", stderr.String())
+	}
+	sessions := sftpSessionInvocations(h.invocations())
+	if len(sessions) != 5 {
+		t.Fatalf("sftp sessions = %d, want 5 (first, rejected BatchMode check, 3 eager)", len(sessions))
+	}
+	// Logged as each mock exits, so count: only the check used BatchMode.
+	if batch := countBatchMode(sessions); batch != 1 {
+		t.Errorf("BatchMode sftp sessions = %d, want only the rejected check", batch)
+	}
+	data, err := os.ReadFile(timing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstWrite := bytes.Index(data, []byte("native_large_first_write"))
+	lastReady := bytes.LastIndex(data, []byte("_ready"))
+	if firstWrite < 0 || lastReady < 0 || lastReady > firstWrite {
+		t.Errorf("a session became ready after the first file write:\n%s", data)
 	}
 }
 

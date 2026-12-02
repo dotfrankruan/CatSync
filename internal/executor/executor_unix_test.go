@@ -118,6 +118,17 @@ func hasBatchMode(args []string) bool {
 	return false
 }
 
+// countBatchMode counts invocations whose argv carries -o BatchMode=yes.
+func countBatchMode(invs []mockexec.Invocation) int {
+	n := 0
+	for _, inv := range invs {
+		if hasBatchMode(inv.Args) {
+			n++
+		}
+	}
+	return n
+}
+
 // sftpSessionInvocations counts mock-ssh invocations that requested the
 // sftp subsystem (argv contains "-s" then "sftp").
 func sftpSessionInvocations(invs []mockexec.Invocation) []mockexec.Invocation {
@@ -3086,11 +3097,12 @@ func TestNativeHardlinkUnsupportedAutoFallback(t *testing.T) {
 	if got := stdinPaths(t, rs[0]); len(got) != 1 || got[0] != "big.bin" {
 		t.Errorf("rsync stdin = %v, want [big.bin]", got)
 	}
-	// Only the stage pool's setup ran: its first session (which answered
-	// the probe) and the BatchMode auth probe. No transfer sessions.
+	// Only the stage pool's first session ran (it answered the probe);
+	// routing needs nothing else, so neither the BatchMode auth check nor
+	// any transfer session was dialed.
 	sessions := sftpSessionInvocations(h.invocations())
-	if len(sessions) > 2 {
-		t.Errorf("sftp sessions = %d, want at most the pool's first session and its BatchMode probe", len(sessions))
+	if len(sessions) != 1 {
+		t.Errorf("sftp sessions = %d, want exactly the pool's first session", len(sessions))
 	}
 	entries, derr := os.ReadDir(h.remoteDir)
 	if derr != nil {
@@ -3690,10 +3702,11 @@ func TestConnectionPeak(t *testing.T) {
 }
 
 // TestSyncSingleFileHighStreams: one file can use more streams than --jobs
-// (only one job ever runs): the stage pool is sized for 32 sessions. They
-// ramp up in the background, so a copy that finishes first stops the ramp;
-// the count is bounded by --streams, and every session after the first is
-// dialed with BatchMode so it can never prompt.
+// (only one job ever runs): the stage pool is sized for 32 sessions, all 32
+// are dialed (the first interactively, the other 31 with BatchMode so they
+// can never prompt), and all 32 carry data for the file. The mock server
+// holds reads until the file has opened 32 handles, so the copy cannot
+// finish before the ramp does and the counts are exact.
 func TestSyncSingleFileHighStreams(t *testing.T) {
 	if !mockexec.SFTPServerAvailable() {
 		t.Skip("real sftp-server is unavailable")
@@ -3701,7 +3714,8 @@ func TestSyncSingleFileHighStreams(t *testing.T) {
 	h := newHarness(t)
 	const name = "many-streams.bin"
 	remote := filepath.Join(h.remoteDir, name)
-	want := bytes.Repeat([]byte("streams-"), 4096)
+	// 32 reads of the copy buffer (256 KiB): one per session, in turn.
+	want := bytes.Repeat([]byte("streams-"), 32<<15)
 	if err := os.WriteFile(remote, want, 0o640); err != nil {
 		t.Fatal(err)
 	}
@@ -3725,6 +3739,7 @@ func TestSyncSingleFileHighStreams(t *testing.T) {
 	cfg.Verify = state.VerifyNone
 	cfg.Jobs = 4
 	cfg.Streams = 32
+	cfg.Env = h.nativeEnv(mockexec.EnvSFTPHoldData + "=32")
 	var stdout bytes.Buffer
 	cfg.Stdout = &stdout
 
@@ -3746,13 +3761,16 @@ func TestSyncSingleFileHighStreams(t *testing.T) {
 		t.Error("content mismatch")
 	}
 	sessions := sftpSessionInvocations(h.invocations())
-	if len(sessions) < 1 || len(sessions) > 32 {
-		t.Errorf("sftp sessions = %d, want 1..32 (bounded by --streams)", len(sessions))
+	if len(sessions) != 32 {
+		t.Fatalf("sftp sessions = %d, want 32 (one per --streams)", len(sessions))
 	}
-	for i, inv := range sessions[1:] {
-		if !hasBatchMode(inv.Args) {
-			t.Errorf("sftp session %d argv = %q, want -o BatchMode=yes after the first session", i+1, inv.Args)
-		}
+	// The invocation log is written as each mock exits, so count rather
+	// than rely on order: only the first session may prompt.
+	if batch := countBatchMode(sessions); batch != 31 {
+		t.Errorf("BatchMode sftp sessions = %d, want 31 (every session after the first)", batch)
+	}
+	if used := h.sftpDataSessions(); used != 32 {
+		t.Errorf("sessions that carried data = %d, want all 32", used)
 	}
 }
 
@@ -3797,7 +3815,8 @@ func TestResumeOverridesConcurrency(t *testing.T) {
 	h := newHarness(t)
 	const name = "resume-streams.bin"
 	remote := filepath.Join(h.remoteDir, name)
-	want := bytes.Repeat([]byte("override-"), 2048)
+	// 16 reads of the copy buffer (256 KiB): one per session.
+	want := bytes.Repeat([]byte("override"), 16<<15)
 	if err := os.WriteFile(remote, want, 0o640); err != nil {
 		t.Fatal(err)
 	}
@@ -3853,21 +3872,24 @@ func TestResumeOverridesConcurrency(t *testing.T) {
 	_, err = Resume(context.Background(), Config{
 		StateDir: h.stateDir,
 		Programs: h.config().Programs,
-		Env:      h.nativeEnv(),
-		Jobs:     3,
-		Streams:  16,
-		Stdout:   &stdout,
+		// Reads wait until the file has 16 handles, so every session of
+		// the override is dialed and used, deterministically.
+		Env:     h.nativeEnv(mockexec.EnvSFTPHoldData + "=16"),
+		Jobs:    3,
+		Streams: 16,
+		Stdout:  &stdout,
 	}, run.ID)
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
-	// The stage pool is sized by the override; sessions ramp up in the
-	// background, so the dial count is bounded by it, not equal to it.
 	if !strings.Contains(stdout.String(), "sharing 16 SFTP session(s)") {
 		t.Errorf("stdout = %q, want the stage pool sized by the --streams override", stdout.String())
 	}
-	if got := len(sftpSessionInvocations(h.invocations())); got < 1 || got > 16 {
-		t.Errorf("sftp sessions = %d, want 1..16 (the --streams override)", got)
+	if got := len(sftpSessionInvocations(h.invocations())); got != 16 {
+		t.Errorf("sftp sessions = %d, want 16 (the --streams override)", got)
+	}
+	if used := h.sftpDataSessions(); used != 16 {
+		t.Errorf("sessions that carried data = %d, want all 16", used)
 	}
 	got, err := os.ReadFile(filepath.Join(h.src, name))
 	if err != nil {

@@ -22,7 +22,8 @@ import (
 //
 // The stage's files share one SFTP session pool of min(files, jobs)
 // sessions (one session per concurrent file, as before), dialed once per
-// stage; the hardlink probe and temp cleanup reuse pool sessions.
+// stage; the hardlink probe runs on its first session before the rest is
+// dialed, and temp cleanup reuses pool sessions.
 //
 // Auto mode assigns this backend only when rsync is unavailable, because
 // batched rsync is considerably faster for many small files; the stage exists
@@ -100,6 +101,11 @@ func (e *Executor) nativeSmallStage(ctx context.Context) error {
 		}
 		if !hardlinkOK {
 			return e.routeSmallWithoutHardlink(idxs, ckptDir)
+		}
+		// Routing used the first session only; the rest of the pool comes
+		// up (and may prompt) now, before any file starts.
+		if err := e.warmStagePool(ctx, sp, e.tasksAt(idxs)); err != nil {
+			return err
 		}
 	}
 

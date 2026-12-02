@@ -834,8 +834,9 @@ func Plan(ctx context.Context, cfg Config) (*PlanOutcome, error) {
 // is advisory: --jobs and --streams are the operator's choice, so a wide plan
 // proceeds, but a typo that would open hundreds of connections is visible.
 // The native-large stage shares one session pool capped at
-// multistream.MaxSFTPStreams, so the warning also says how many sessions the
-// run will really hold.
+// multistream.MaxSFTPStreams, so the warning names that cap. Both numbers
+// count long-lived connections (SFTP sessions, rsync transports); the short
+// per-file ssh commands (mtime, identity checks) come on top.
 func (e *Executor) warnConnectionPeak(large, small, conservative int) {
 	jobs := max(e.cfg.Jobs, 1)
 	streams := max(e.cfg.Streams, 1)
@@ -844,10 +845,10 @@ func (e *Executor) warnConnectionPeak(large, small, conservative int) {
 	peak := connectionPeak(large, small, conservative, e.cfg.Jobs, e.cfg.Streams)
 	switch {
 	case requested > nativePoolSessions(large, jobs, streams):
-		e.warnf("plan asks for %d concurrent SSH connections (%d large file(s) × %d stream(s) per job); the native stage shares at most %d SFTP sessions across those files, so the run holds up to %d; continuing as requested",
-			requested, largeAtOnce, streams, nativePoolSessions(large, jobs, streams), peak)
+		e.warnf("plan asks for %d concurrent SSH connections (%d large file(s) × %d stream(s) per job); the native stage shares at most %d SFTP sessions across those files (short per-file ssh commands not counted); continuing as requested",
+			requested, largeAtOnce, streams, nativePoolSessions(large, jobs, streams))
 	case peak > MaxSSHConnections:
-		e.warnf("plan can hold up to %d concurrent SSH connections (%d large file(s) × %d stream(s) per job); continuing as requested",
+		e.warnf("plan can hold up to %d concurrent SSH connections for SFTP sessions and rsync transports (%d large file(s) × %d stream(s) per job; short per-file ssh commands not counted); continuing as requested",
 			peak, largeAtOnce, streams)
 	}
 }
