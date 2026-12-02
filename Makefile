@@ -30,7 +30,7 @@ cover:
 	$(GO) tool cover -func=coverage.out | tail -n 1
 
 vuln:
-	$(GO) run golang.org/x/vuln/cmd/govulncheck@latest ./...
+	$(GO) run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
 # Every platform the release workflow publishes.
 PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64

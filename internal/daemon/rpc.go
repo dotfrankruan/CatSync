@@ -35,7 +35,6 @@ type httpRPCWriter struct {
 	w      http.ResponseWriter
 	enc    *json.Encoder
 	stream bool
-	broken bool
 }
 
 func (h *httpRPCWriter) BeginJSON() {
