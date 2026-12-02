@@ -136,9 +136,12 @@ func (s *poolSession) shutdown() error {
 //
 // # Ramp-up
 //
-// One dialer goroutine dials sessions strictly one after another — never two
-// at the same time — so the pool's own dials can never have two prompts
-// pending. The first session is dialed exactly as before (it may prompt).
+// One dialer goroutine at a time drives the dials. Every dial that may
+// prompt runs alone: the first session, the BatchMode probe, and every dial
+// of the eager ramp are dialed strictly one after another, so the pool's
+// own dials can never have two prompts pending. Only background ramp dials,
+// which cannot prompt, run concurrently (see Concurrent dials below). The
+// first session is dialed exactly as before (it may prompt).
 // It alone answers AcquireFirst, which routing decisions (the hardlink
 // capability probe) use, so a stage that is routed elsewhere never dials a
 // second session. The rest of the pool is dialed only once Warm or Acquire
@@ -166,6 +169,17 @@ func (s *poolSession) shutdown() error {
 //
 // Background dials never print ssh's stderr; their failures are reported
 // through SFTPConfig.OnEvent with the captured stderr in the error.
+//
+// # Concurrent dials
+//
+// In background mode up to SFTPConfig.DialConcurrency ramp dials (default
+// DefaultDialConcurrency) are in flight at once, each on its own goroutine
+// with its own BatchMode deadline and its own events. A dial is reserved
+// (index, slot, size budget) under the pool lock and settled under it: its
+// slot is freed in the same critical section in which its session joins,
+// so the ramp can never start a dial that would take the pool over size.
+// A per-dial admission hook (a global connection budget) belongs between
+// reservation and dial (see runDial).
 //
 // # Distribution
 //
@@ -198,6 +212,8 @@ func (s *poolSession) shutdown() error {
 //   - Any later dial failing (background or eager) stops the ramp: the pool
 //     keeps the sessions it has, reports EventDialFailed, and never retries
 //     ramp dials, so a server-side session limit cannot cause a dial storm.
+//     Concurrent dials already in flight are not aborted; each finishes
+//     under its own deadline, and one that succeeds joins the pool.
 //   - A session that ends on its own is reaped, reported as
 //     EventSessionLost, and never handed out again. Every file holding a
 //     handle on it sees I/O errors and fails (normally one file, because
@@ -206,9 +222,11 @@ func (s *poolSession) shutdown() error {
 //     (fsync) fails too. In background mode the pool dials a replacement
 //     unless the ramp was stopped.
 //
-// The pool never holds more than size sessions, counting a dial in flight.
-// Every process (including one still dialing) is reaped by Close or by
-// cancellation of the context passed to NewSessionPool.
+// The pool never holds more than size sessions, counting dials in flight
+// and lost sessions still being reaped. Every process (including those
+// still dialing) is reaped by Close or by cancellation of the context
+// passed to NewSessionPool, and a dial that completes during Close is shut
+// down instead of joining.
 type SessionPool struct {
 	cfg   SFTPConfig
 	argv  []string // ssh argv; nil for the Dial transport
@@ -217,23 +235,31 @@ type SessionPool struct {
 	stop  context.CancelFunc
 	start time.Time
 
-	mu         sync.Mutex
-	changed    chan struct{} // closed and replaced on every state change
-	sessions   []*poolSession
-	live       []*poolSession
-	leases     map[*Lease]struct{}
-	next       int
-	mode       rampMode
-	dialing    bool // the dialer goroutine is running
-	inFlight   bool // a dial is in progress right now
-	dialCancel context.CancelFunc
-	gen        int
-	failedGen  int
-	failErr    error
-	ready      bool
-	rampDone   bool // a later dial failed: no more ramp dials
-	closed     bool
-	stats      PoolStats
+	mu       sync.Mutex
+	changed  chan struct{} // closed and replaced on every state change
+	sessions []*poolSession
+	live     []*poolSession
+	leases   map[*Lease]struct{}
+	next     int
+	mode     rampMode
+	dialing  bool // the dialer goroutine is running
+	// inFlight counts dials in progress; dialCancels aborts them (by
+	// session index). reaping counts lost sessions whose process is still
+	// being torn down. Sessions are counted against size from the moment
+	// their dial is reserved until they are reaped: live + inFlight +
+	// reaping never exceeds size.
+	inFlight    int
+	dialCancels map[int]context.CancelFunc
+	reaping     int
+	// dialLimit bounds concurrent background ramp dials (DialConcurrency).
+	dialLimit int
+	gen       int
+	failedGen int
+	failErr   error
+	ready     bool
+	rampDone  bool // a later dial failed: no more ramp dials
+	closed    bool
+	stats     PoolStats
 
 	// wantRamp is set by the first Warm or Acquire: the dialer may go past
 	// the first session (probe, then ramp). Until then the pool holds at
@@ -263,7 +289,8 @@ type PoolStats struct {
 	// Failed counts failed dials, Lost sessions that ended on their own.
 	Failed, Lost int
 	// Live is the number of sessions currently usable, Peak the largest
-	// number of sessions ever held at once (including a dial in flight).
+	// number of sessions ever held at once (including dials in flight and
+	// lost sessions still being reaped).
 	Live, Peak int
 }
 
@@ -284,11 +311,16 @@ func NewSessionPool(ctx context.Context, cfg SFTPConfig, size int) (*SessionPool
 			return nil, err
 		}
 	}
+	limit := cfg.DialConcurrency
+	if limit <= 0 {
+		limit = DefaultDialConcurrency
+	}
 	pctx, stop := context.WithCancel(ctx)
 	p := &SessionPool{
 		cfg: cfg, argv: argv, size: size, ctx: pctx, stop: stop,
 		start: time.Now(), changed: make(chan struct{}),
 		leases: map[*Lease]struct{}{}, failedGen: -1,
+		dialCancels: map[int]context.CancelFunc{}, dialLimit: min(limit, size),
 	}
 	// Cancellation watcher: close every read end so in-flight SFTP calls on
 	// a Dial transport (whose connection is not bound to the context)
@@ -325,12 +357,14 @@ func (p *SessionPool) broadcastLocked() {
 	p.changed = make(chan struct{})
 }
 
+// heldLocked is the number of sessions counted against the pool size:
+// live ones, dials in flight, and lost ones still being reaped.
+func (p *SessionPool) heldLocked() int {
+	return len(p.live) + p.inFlight + p.reaping
+}
+
 func (p *SessionPool) notePeakLocked() {
-	n := len(p.live)
-	if p.inFlight {
-		n++
-	}
-	if n > p.stats.Peak {
+	if n := p.heldLocked(); n > p.stats.Peak {
 		p.stats.Peak = n
 	}
 }
@@ -492,36 +526,78 @@ func (p *SessionPool) startDialerLocked(fresh bool) {
 	go p.dialer(p.gen, fresh)
 }
 
-// dial establishes one session. The process context is a child of the pool
-// context, cancelled only after the session is torn down (or by Close, to
-// abort a dial in flight).
-func (p *SessionPool) dial(batch, ramp, background, probe bool) (*poolSession, error) {
-	p.mu.Lock()
+// dialKind describes one dial for its events, argv, and deadline.
+type dialKind struct {
+	batch      bool // ssh runs with -o BatchMode=yes
+	ramp       bool // a dial after the first session and the probe
+	background bool // data may already be flowing
+	probe      bool // the BatchMode probe
+}
+
+// dialSlot is one reserved dial: its session index and the process
+// context, a child of the pool context that is cancelled only after the
+// session is torn down (or by Close, cancellation, or the BatchMode
+// deadline, to abort the dial).
+type dialSlot struct {
+	idx    int
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// reserveDialLocked claims the next session index and counts the dial
+// against the pool size and the in-flight count until settle. It returns
+// nil once the pool is closing.
+func (p *SessionPool) reserveDialLocked() *dialSlot {
 	if p.closed || p.ctx.Err() != nil {
-		p.mu.Unlock()
-		return nil, ErrSessionPoolClosed
+		return nil
 	}
 	idx := p.next
 	p.next++
 	p.stats.Started++
 	dctx, cancel := context.WithCancel(p.ctx)
-	p.dialCancel = cancel
-	p.inFlight = true
+	p.dialCancels[idx] = cancel
+	p.inFlight++
 	p.notePeakLocked()
-	p.mu.Unlock()
+	return &dialSlot{idx: idx, ctx: dctx, cancel: cancel}
+}
 
-	ev := SessionEvent{Session: idx, Ramp: ramp, Background: background, Probe: probe, BatchMode: batch && p.argv != nil}
+// dialSequential reserves, runs, and settles one dial on the calling
+// goroutine: the first session and the probe, which never overlap another
+// dial. It returns the session only if it joined the pool.
+func (p *SessionPool) dialSequential(k dialKind) (*poolSession, error) {
+	p.mu.Lock()
+	slot := p.reserveDialLocked()
+	p.mu.Unlock()
+	if slot == nil {
+		return nil, ErrSessionPoolClosed
+	}
+	s, err := p.runDial(slot, k)
+	if !p.settle(slot, s, false) && err == nil {
+		return nil, ErrSessionPoolClosed
+	}
+	return s, err
+}
+
+// runDial establishes the session of a reserved slot. It does not touch the
+// pool's session accounting; the caller must settle the slot.
+func (p *SessionPool) runDial(slot *dialSlot, k dialKind) (*poolSession, error) {
+	// A per-dial admission hook (a global connection budget across pools)
+	// belongs here: after the slot is reserved, so the pool's own bounds
+	// already hold while it waits, and before the event and the BatchMode
+	// deadline, so waiting for admission is neither timed nor reported as
+	// dialing. Close and cancellation reach it through slot.ctx.
+	ev := SessionEvent{Session: slot.idx, Ramp: k.ramp, Background: k.background, Probe: k.probe, BatchMode: k.batch && p.argv != nil}
 	ev.Kind = EventDialStart
 	p.cfg.emit(p.start, ev)
 	argv := p.argv
-	if batch && argv != nil {
+	if k.batch && argv != nil {
 		argv = batchModeArgv(argv)
 	}
 	began := time.Now()
-	deadline := p.armBatchDeadline(batch, ramp, probe, cancel)
+	deadline := p.armBatchDeadline(k.batch, k.ramp, k.probe, slot.cancel)
 	// A BatchMode dial cannot prompt, so its stderr is never needed on the
 	// terminal; a failure carries it in the error instead.
-	s, err := p.cfg.startSessionQuiet(dctx, argv, batch || background || probe)
+	s, err := p.cfg.startSessionQuiet(slot.ctx, argv, k.batch || k.background || k.probe)
 	if deadline.expired() {
 		if err == nil {
 			_ = s.close()
@@ -530,8 +606,6 @@ func (p *SessionPool) dial(batch, ramp, background, probe bool) (*poolSession, e
 	}
 
 	p.mu.Lock()
-	p.dialCancel = nil
-	p.inFlight = false
 	stopping := p.closed || p.ctx.Err() != nil
 	if err != nil {
 		p.stats.Failed++
@@ -540,8 +614,8 @@ func (p *SessionPool) dial(batch, ramp, background, probe bool) (*poolSession, e
 	}
 	p.mu.Unlock()
 	if err != nil {
-		cancel()
-		err = fmt.Errorf("multistream: sftp session %d: %w", idx, err)
+		slot.cancel()
+		err = fmt.Errorf("multistream: sftp session %d: %w", slot.idx, err)
 		if !stopping {
 			// A dial aborted by Close or cancellation is not a failure.
 			ev.Kind, ev.Err = EventDialFailed, err
@@ -551,14 +625,40 @@ func (p *SessionPool) dial(batch, ramp, background, probe bool) (*poolSession, e
 	}
 	ev.Kind = EventSessionReady
 	p.cfg.emit(p.start, ev)
-	return &poolSession{index: idx, sess: s, cancel: cancel}, nil
+	return &poolSession{index: slot.idx, sess: s, cancel: slot.cancel}, nil
+}
+
+// settle ends a slot's reservation. An established session s joins the
+// pool in the same critical section, so between the end of its dial and
+// its registration no other dial can take its place in the size budget.
+// stopRamp marks a failed ramp dial: no further ramp dial starts. settle
+// reports whether s joined; a session that cannot join (the pool closed
+// meanwhile) is shut down and reaped here, so no dial result is ever handed
+// out after Close.
+func (p *SessionPool) settle(slot *dialSlot, s *poolSession, stopRamp bool) bool {
+	p.mu.Lock()
+	delete(p.dialCancels, slot.idx)
+	p.inFlight--
+	if stopRamp && !p.closed && p.ctx.Err() == nil {
+		p.rampDone = true
+	}
+	ok := s != nil && p.addLocked(s)
+	if !ok {
+		// Wake the ramp loop waiting for a free dial slot.
+		p.broadcastLocked()
+	}
+	p.mu.Unlock()
+	if s != nil && !ok {
+		_ = s.shutdown()
+	}
+	return ok
 }
 
 // addLocked registers an established session, hands it to leases that want
 // more sessions, and starts its liveness watcher. It reports false when the
 // pool closed meanwhile; the caller then shuts the session down.
 func (p *SessionPool) addLocked(s *poolSession) bool {
-	if p.closed {
+	if p.closed || p.ctx.Err() != nil {
 		return false
 	}
 	p.stats.Established++
@@ -646,20 +746,17 @@ func (p *SessionPool) dialer(gen int, fresh bool) {
 			}
 			p.failedGen, p.failErr = gen, err
 		}
+		// A session lost while this dialer was finishing found it still
+		// running and so started no replacement; continue the ramp.
+		if len(p.live) > 0 && p.mode == rampBackground && p.wantRamp && !p.rampDone &&
+			!p.closed && p.ctx.Err() == nil && p.heldLocked() < p.size {
+			p.startDialerLocked(false)
+		}
 		// Leases waiting for a session the ramp will no longer bring
 		// share one now.
 		p.rebalanceLocked()
 		p.broadcastLocked()
 		p.mu.Unlock()
-	}
-	keep := func(s *poolSession) bool {
-		p.mu.Lock()
-		ok := p.addLocked(s)
-		p.mu.Unlock()
-		if !ok {
-			_ = s.shutdown()
-		}
-		return ok
 	}
 
 	p.mu.Lock()
@@ -670,13 +767,8 @@ func (p *SessionPool) dialer(gen int, fresh bool) {
 		// Session-0 semantics. Once the pool has proven it can dial without
 		// prompting, even a fresh attempt uses BatchMode, because other
 		// files' progress may be on screen.
-		s, err := p.dial(mode == rampBackground, false, false, false)
-		if err != nil {
+		if _, err := p.dialSequential(dialKind{batch: mode == rampBackground}); err != nil {
 			finish(err)
-			return
-		}
-		if !keep(s) {
-			finish(nil)
 			return
 		}
 	}
@@ -731,11 +823,14 @@ func (p *SessionPool) decideMode() rampMode {
 		// Nothing to ramp. Staying eager keeps a later fresh attempt free
 		// of BatchMode, because nothing proved that ssh needs no input.
 	default:
-		if s, err := p.dial(true, false, false, true); err == nil {
+		_, err := p.dialSequential(dialKind{batch: true, probe: true})
+		switch {
+		case err == nil:
 			mode = rampBackground
-			if !p.keepProbe(s) {
-				return mode
-			}
+		case errors.Is(err, ErrSessionPoolClosed):
+			// The pool closed around the probe: nothing else is dialed,
+			// so the mode is not recorded.
+			return mode
 		}
 	}
 	p.mu.Lock()
@@ -744,43 +839,52 @@ func (p *SessionPool) decideMode() rampMode {
 	return mode
 }
 
-func (p *SessionPool) keepProbe(s *poolSession) bool {
-	p.mu.Lock()
-	ok := p.addLocked(s)
-	p.mu.Unlock()
-	if !ok {
-		_ = s.shutdown()
-	}
-	return ok
-}
-
-// ramp dials sessions one at a time until the pool is full, it is closed,
-// or a dial fails.
+// ramp dials sessions until the pool is full, it is closed, or a dial
+// fails. In background mode (no dial can prompt) up to dialLimit dials run
+// at the same time, each on its own goroutine with its own BatchMode
+// deadline; in eager mode (dials may prompt) exactly one runs at a time.
+//
+// A failed dial stops the ramp: no new dial starts. Dials already in
+// flight are not aborted: each finishes under its own deadline and, if it
+// succeeds, joins the pool like any other session. They started before the
+// failure was known, aborting them would not undo the server-side
+// connection attempt, and keeping them matches the sequential rule that
+// the pool keeps the sessions it has. Close and cancellation abort every
+// dial in flight; ramp returns only after all of them have settled.
 func (p *SessionPool) ramp(mode rampMode) {
-	background := mode == rampBackground
+	k := dialKind{ramp: true}
+	limit := 1
+	if mode == rampBackground {
+		k.batch, k.background = true, true
+		limit = p.dialLimit
+	}
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	for {
-		p.mu.Lock()
-		stop := p.closed || p.rampDone || p.ctx.Err() != nil || len(p.live) >= p.size
-		p.mu.Unlock()
-		if stop {
-			return
-		}
-		s, err := p.dial(background, true, background, false)
-		if err != nil {
-			p.mu.Lock()
-			if !p.closed && p.ctx.Err() == nil {
-				p.rampDone = true
+		stop := p.closed || p.rampDone || p.ctx.Err() != nil
+		for !stop && p.inFlight < limit && p.heldLocked() < p.size {
+			slot := p.reserveDialLocked()
+			if slot == nil {
+				break
 			}
-			p.mu.Unlock()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s, err := p.runDial(slot, k)
+				p.settle(slot, s, err != nil)
+			}()
+		}
+		if stop || p.inFlight == 0 {
+			// Stopped (in-flight dials settle before wg.Wait returns),
+			// or full with nothing in flight.
 			return
 		}
-		p.mu.Lock()
-		ok := p.addLocked(s)
+		ch := p.changed
 		p.mu.Unlock()
-		if !ok {
-			_ = s.shutdown()
-			return
-		}
+		<-ch
+		p.mu.Lock()
 	}
 }
 
@@ -797,15 +901,18 @@ func (p *SessionPool) watch(s *poolSession) {
 	s.dead = true
 	s.lost = true
 	p.removeLiveLocked(s)
+	// Still counted against the size until reaped, so a replacement (from
+	// this goroutine or from a ramp that is running) is never dialed while
+	// the old process is alive.
+	p.reaping++
 	cancelled := p.ctx.Err() != nil
 	p.mu.Unlock()
 
-	// Reap before a replacement can be dialed, so the live+dialing count
-	// never exceeds the pool size.
 	_ = s.shutdown()
 	if cancelled {
 		// Cancellation tore the session down; that is not a loss to report.
 		p.mu.Lock()
+		p.reaping--
 		if len(p.live) == 0 {
 			p.ready = false
 		}
@@ -823,6 +930,7 @@ func (p *SessionPool) watch(s *poolSession) {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.reaping--
 	p.stats.Lost++
 	if len(p.live) == 0 {
 		// The next Acquire starts a fresh attempt.
@@ -1047,8 +1155,10 @@ func (p *SessionPool) Close() error {
 		return nil
 	}
 	p.closed = true
-	if p.dialCancel != nil {
-		p.dialCancel()
+	// Abort every dial in flight; each one settles (and reaps its process)
+	// before the dialer goroutine, which dialWG waits for, returns.
+	for _, cancel := range p.dialCancels {
+		cancel()
 	}
 	p.broadcastLocked()
 	p.mu.Unlock()

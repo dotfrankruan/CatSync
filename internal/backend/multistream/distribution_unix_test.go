@@ -23,34 +23,58 @@ import (
 // steppedDialer is a Dial transport (in-process SFTP over net.Pipe) whose
 // dials after the first free ones each wait for a token, so a test decides
 // exactly when every session of a background ramp comes up. Dials from
-// failFrom on fail. Server ends are kept so a test can kill one session.
+// failFrom on fail, and a gated dial that receives a failure token fails.
+// It tracks how many dials are in flight at once and how many connections
+// are open (dialed and not yet cleaned up).
 type steppedDialer struct {
 	free     int
 	failFrom int // 0: never
 	tokens   chan struct{}
+	failures chan struct{}
 
-	mu      sync.Mutex
-	n       int
-	servers map[int]net.Conn // by dial order, which is the session index
+	mu             sync.Mutex
+	n              int
+	inFlight, peak int // dials in progress, and their maximum
+	open           int // connections handed out and not yet cleaned up
+	waiting        int // gated dials waiting for a token
 }
 
 func newSteppedDialer(free int) *steppedDialer {
-	return &steppedDialer{free: free, tokens: make(chan struct{}, 64), servers: map[int]net.Conn{}}
+	return &steppedDialer{free: free, tokens: make(chan struct{}, 64), failures: make(chan struct{}, 64)}
 }
 
 func (d *steppedDialer) dial(ctx context.Context) (io.ReadWriteCloser, func(), error) {
 	d.mu.Lock()
 	idx := d.n
 	d.n++
+	d.inFlight++
+	d.peak = max(d.peak, d.inFlight)
 	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		d.inFlight--
+		d.mu.Unlock()
+	}()
 	if d.failFrom > 0 && idx >= d.failFrom {
 		return nil, nil, errors.New("stepped dialer: no more sessions")
 	}
 	if idx >= d.free {
+		d.mu.Lock()
+		d.waiting++
+		d.mu.Unlock()
+		var err error
 		select {
 		case <-d.tokens:
+		case <-d.failures:
+			err = errors.New("stepped dialer: dial refused")
 		case <-ctx.Done():
-			return nil, nil, ctx.Err()
+			err = ctx.Err()
+		}
+		d.mu.Lock()
+		d.waiting--
+		d.mu.Unlock()
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 	c1, c2 := net.Pipe()
@@ -58,22 +82,49 @@ func (d *steppedDialer) dial(ctx context.Context) (io.ReadWriteCloser, func(), e
 	if err != nil {
 		return nil, nil, err
 	}
-	d.mu.Lock()
-	d.servers[idx] = c2
-	d.mu.Unlock()
 	go func() {
 		_ = srv.Serve()
 		_ = c2.Close()
 	}()
-	return c1, func() { _ = c1.Close() }, nil
+	d.mu.Lock()
+	d.open++
+	d.mu.Unlock()
+	var once sync.Once
+	return c1, func() {
+		once.Do(func() {
+			_ = c1.Close()
+			d.mu.Lock()
+			d.open--
+			d.mu.Unlock()
+		})
+	}, nil
 }
 
-// kill ends session idx from the server side, like an ssh process dying.
-func (d *steppedDialer) kill(idx int) {
+// counts returns the dials started, the dials waiting at the gate, the peak
+// of dials in flight at once, and the open connections.
+func (d *steppedDialer) counts() (started, waiting, peak, open int) {
 	d.mu.Lock()
-	c := d.servers[idx]
-	d.mu.Unlock()
-	_ = c.Close()
+	defer d.mu.Unlock()
+	return d.n, d.waiting, d.peak, d.open
+}
+
+// killSession ends the pool's session idx by closing its connection, like
+// an ssh process dying. Dials can complete out of order, so the pool's
+// session index, not the dial order, names the victim.
+func killSession(t *testing.T, p *SessionPool, idx int) {
+	t.Helper()
+	p.mu.Lock()
+	var victim *poolSession
+	for _, s := range p.sessions {
+		if s.index == idx {
+			victim = s
+		}
+	}
+	p.mu.Unlock()
+	if victim == nil {
+		t.Fatalf("no session %d", idx)
+	}
+	victim.sess.closeRx()
 }
 
 // step lets one more gated dial complete and waits until the pool has
@@ -345,7 +396,8 @@ func TestPoolDistributionSharesOnlyWhenOversubscribed(t *testing.T) {
 		st := p.Stats()
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		return st.Established == 2 && st.Failed == 1 && !p.dialing
+		// Both ramp dials run at once and both fail.
+		return st.Established == 2 && st.Failed == 2 && !p.dialing
 	})
 	l1, err := p.Acquire(context.Background(), 1)
 	if err != nil {
@@ -393,7 +445,7 @@ func TestPoolDistributionLostSessionHitsOneFile(t *testing.T) {
 	}
 	assertDisjointCover(t, 2, 4, a, b)
 	victim := a.sessionIndexes()[1]
-	d.kill(victim)
+	killSession(t, p, victim)
 	waitFor(t, "the replacement", func() bool { return p.Stats().Lost == 1 && p.Stats().Live == 4 })
 	waitFor(t, "the replacement to reach the file that lost a session", func() bool {
 		p.mu.Lock()
@@ -528,25 +580,29 @@ func TestSessionPoolProbeTimeoutSelectsEager(t *testing.T) {
 	assertAllDead(t, dir, 4)
 }
 
-// TestSessionPoolRampDialTimeoutStopsRamp: a background (BatchMode) dial
-// that hangs is aborted at its deadline and stops the ramp; the lease keeps
-// working on the sessions it has.
+// TestSessionPoolRampDialTimeoutStopsRamp: background (BatchMode) dials
+// that hang are aborted at their deadline (each its own) and stop the ramp;
+// the lease keeps working on the sessions it has. With two concurrent
+// dials and room for a third session, nothing is dialed after the
+// timeouts.
 func TestSessionPoolRampDialTimeoutStopsRamp(t *testing.T) {
 	withDialGrace(t, 200*time.Millisecond)
 	dir := t.TempDir()
 	never := filepath.Join(t.TempDir(), "never")
 	cfg := helperConfig(t, dir, envGateFrom+"=3", envGate+"="+never)
+	cfg.DialConcurrency = 2
 	events := &eventLog{}
 	cfg.OnEvent = events.add
-	p := newTestPool(t, context.Background(), cfg, 4)
-	l, err := p.Acquire(context.Background(), 4)
+	p := newTestPool(t, context.Background(), cfg, 5)
+	l, err := p.Acquire(context.Background(), 5)
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the ramp dial to time out", func() bool { return len(events.find(EventDialFailed)) == 1 })
-	failed := events.find(EventDialFailed)
-	if !failed[0].Ramp || !errors.Is(failed[0].Err, errDialTimeout) {
-		t.Errorf("dial failure = %+v, want a timed-out ramp dial", failed[0])
+	waitFor(t, "the ramp dials to time out", func() bool { return len(events.find(EventDialFailed)) == 2 })
+	for _, ev := range events.find(EventDialFailed) {
+		if !ev.Ramp || !errors.Is(ev.Err, errDialTimeout) {
+			t.Errorf("dial failure = %+v, want a timed-out ramp dial", ev)
+		}
 	}
 	if _, err := l.Primary().Stat("/"); err != nil {
 		t.Fatal(err)
@@ -555,10 +611,13 @@ func TestSessionPoolRampDialTimeoutStopsRamp(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(sftpArgvs(t, dir)); n != 3 {
-		t.Errorf("sftp dials = %d, want 3 (no dial after the timeout)", n)
+	if n := len(sftpArgvs(t, dir)); n != 4 {
+		t.Errorf("sftp dials = %d, want 4 (no dial after the timeouts)", n)
 	}
-	assertAllDead(t, dir, 3)
+	if st := p.Stats(); st.Established != 2 {
+		t.Errorf("established = %d, want 2", st.Established)
+	}
+	assertAllDead(t, dir, 4)
 }
 
 // TestRampUpNotSlowerThanEager is throughput-shaped: two files × 4 streams

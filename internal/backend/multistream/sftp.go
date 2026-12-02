@@ -77,10 +77,27 @@ type SFTPConfig struct {
 	RemoteIdentity func(ctx context.Context, remotePath string) (size uint64, mtime time.Time, err error)
 	// OnEvent, when set, receives session-lifecycle and first-write timing
 	// events (see SessionEvent) from SessionPool and the transfer engine. It
-	// is diagnostic only: it may be called from background goroutines and
-	// must not block. When nil, no event is built and no clock is read.
+	// is diagnostic only: it may be called concurrently from background
+	// goroutines and must not block. When nil, no event is built and no
+	// clock is read.
 	OnEvent func(SessionEvent)
+	// DialConcurrency bounds how many background ramp dials one
+	// SessionPool runs at the same time (see SessionPool). Zero means
+	// DefaultDialConcurrency; 1 dials strictly one at a time. It never
+	// applies to the first session, the BatchMode probe, or the eager
+	// (prompting) ramp, which are always sequential.
+	DialConcurrency int
 }
+
+// DefaultDialConcurrency is the default bound on background dials one
+// SessionPool has in flight at once. sshd's default "MaxStartups 10:30:100"
+// starts dropping new connections at random once 10 are unauthenticated at
+// the same time, counted over every client of the server. Four per pool
+// keeps two pools of one run (overlapping stages) at 8, below that limit,
+// with room for CatSync's short per-file ssh commands and for other users;
+// and for the usual --streams 4 it brings a file's sessions up in one login
+// round trip.
+const DefaultDialConcurrency = 4
 
 // batchModeArgv returns the Command argv with "-o BatchMode=yes" inserted
 // just before "-T" (after -6/-p, which keep their positions), so that ssh

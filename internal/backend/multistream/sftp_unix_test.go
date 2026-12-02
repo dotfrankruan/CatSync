@@ -39,8 +39,9 @@ const (
 	envNoExt      = "CATSYNC_TEST_SFTP_NOEXT"      // advertise no SFTP extensions
 
 	// The knobs below count only SFTP subsystem invocations (never remote
-	// commands), in the record directory's "sftp-count" file. A pool dials
-	// sequentially, so the counter is race-free.
+	// commands), in the record directory's "sftp-count" file, in start
+	// order (updates are serialized by the record lock, because a pool can
+	// start several sessions at once).
 	envFailFrom    = "CATSYNC_TEST_SFTP_FAILFROM"      // the Nth and later sftp sessions exit 42
 	envGateFrom    = "CATSYNC_TEST_SFTP_GATE_FROM"     // the Nth and later sftp sessions wait for envGate
 	envGate        = "CATSYNC_TEST_SFTP_GATE"          // path whose existence opens the gate
@@ -236,19 +237,21 @@ func parseEpochNanos(s string) (time.Time, error) {
 // in-memory SFTP server on stdin/stdout.
 func runFakeSSH() int {
 	if dir := os.Getenv(envRecord); dir != "" {
-		_ = os.WriteFile(filepath.Join(dir, "argv"), []byte(strings.Join(os.Args[1:], "\x00")), 0o600)
-		if af, err := os.OpenFile(filepath.Join(dir, "argvs"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err == nil {
-			fmt.Fprintln(af, strings.Join(os.Args[1:], "\x00"))
-			af.Close()
-		}
-		_ = os.WriteFile(filepath.Join(dir, "pid"), []byte(fmt.Sprint(os.Getpid())), 0o600)
-		// Append to the per-pool pid log; sessions start sequentially, so
-		// appends never race.
-		f, err := os.OpenFile(filepath.Join(dir, "pids"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
-		if err == nil {
-			fmt.Fprintln(f, os.Getpid())
-			f.Close()
-		}
+		// A pool may start several sessions at once: the record lock
+		// keeps the logs whole and in start order.
+		withRecordLock(dir, func() {
+			_ = os.WriteFile(filepath.Join(dir, "argv"), []byte(strings.Join(os.Args[1:], "\x00")), 0o600)
+			if af, err := os.OpenFile(filepath.Join(dir, "argvs"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err == nil {
+				fmt.Fprintln(af, strings.Join(os.Args[1:], "\x00"))
+				af.Close()
+			}
+			_ = os.WriteFile(filepath.Join(dir, "pid"), []byte(fmt.Sprint(os.Getpid())), 0o600)
+			f, err := os.OpenFile(filepath.Join(dir, "pids"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+			if err == nil {
+				fmt.Fprintln(f, os.Getpid())
+				f.Close()
+			}
+		})
 	}
 	if name := os.Getenv(envEchoEnv); name != "" {
 		fmt.Fprintln(os.Stderr, os.Getenv(name))
@@ -261,19 +264,13 @@ func runFakeSSH() int {
 		return n
 	}
 	if nth := os.Getenv(envFailNth); nth != "" {
-		// Sequential startups make the counter file race-free.
 		dir := os.Getenv(envRecord)
 		var n, count int
 		if _, err := fmt.Sscanf(nth, "%d", &n); err != nil {
 			n = 0
 		}
 		if dir != "" {
-			path := filepath.Join(dir, "count")
-			if data, err := os.ReadFile(path); err == nil {
-				fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &count)
-			}
-			count++
-			_ = os.WriteFile(path, []byte(fmt.Sprint(count)), 0o600)
+			count = bumpCounter(dir, "count")
 		}
 		if n > 0 && count == n {
 			return 42
@@ -380,6 +377,36 @@ func serveThrottled(rate int64) int {
 	return 0
 }
 
+// withRecordLock runs fn holding an exclusive flock on dir/lock, so fake-ssh
+// processes that a pool starts at the same time update the record files one
+// at a time.
+func withRecordLock(dir string, fn func()) {
+	f, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		fn()
+		return
+	}
+	defer f.Close()
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	fn()
+}
+
+// bumpCounter increments the counter in dir/name under the record lock and
+// returns its new value (1 for the first invocation).
+func bumpCounter(dir, name string) int {
+	count := 0
+	withRecordLock(dir, func() {
+		path := filepath.Join(dir, name)
+		if data, err := os.ReadFile(path); err == nil {
+			fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &count)
+		}
+		count++
+		_ = os.WriteFile(path, []byte(fmt.Sprint(count)), 0o600)
+	})
+	return count
+}
+
 func envInt(name string) int {
 	var n int
 	if v := os.Getenv(name); v != "" {
@@ -398,13 +425,7 @@ func sftpCountKnobs() (int, bool) {
 	if (from <= 0 && gateFrom <= 0) || dir == "" {
 		return 0, false
 	}
-	path := filepath.Join(dir, "sftp-count")
-	count := 0
-	if data, err := os.ReadFile(path); err == nil {
-		fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &count)
-	}
-	count++
-	_ = os.WriteFile(path, []byte(fmt.Sprint(count)), 0o600)
+	count := bumpCounter(dir, "sftp-count")
 	if from > 0 && count >= from {
 		fmt.Fprintln(os.Stderr, "fake ssh: no more sessions")
 		return 42, true

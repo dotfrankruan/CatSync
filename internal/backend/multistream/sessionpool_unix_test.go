@@ -185,8 +185,10 @@ func TestSessionPoolLeaseBeforeRampCompletes(t *testing.T) {
 	})
 	stop()
 	mu.Lock()
-	if fmt.Sprint(joined) != "[1 2 3]" {
-		t.Errorf("joined = %v, want [1 2 3] in dial order", joined)
+	// The probe's session is the lease's first non-primary; the two ramp
+	// sessions are dialed concurrently and may join in either order.
+	if len(joined) != 3 || joined[0] != 1 || joined[1]+joined[2] != 5 || joined[1] == joined[2] {
+		t.Errorf("joined = %v, want [1 2 3] or [1 3 2]", joined)
 	}
 	mu.Unlock()
 	l.Release()
@@ -301,14 +303,16 @@ func startPipeSFTPServer() (io.ReadWriteCloser, func(), error) {
 
 // TestSessionPoolLaterFailureDegrades: a ramp dial failing stops the ramp
 // and is reported, but the transfer completes correctly on the sessions
-// already up, and the pool never retries the failed dial.
+// already up, and the pool never retries the failed dial. The ramp dials
+// DefaultDialConcurrency sessions at once; they all fail, and nothing is
+// dialed after the first failure although the pool has room for more.
 func TestSessionPoolLaterFailureDegrades(t *testing.T) {
 	env := newTransferEnv(t, 96<<10, 8<<10)
 	dir := t.TempDir()
 	env.opts.SFTP = helperConfig(t, dir, envRealServer+"=1", envFailFrom+"=3")
 	events := &eventLog{}
 	env.opts.SFTP.OnEvent = events.add
-	env.opts.Streams, env.opts.Workers = 4, 4
+	env.opts.Streams, env.opts.Workers = 8, 8
 	env.opts.CheckpointPath = env.ckptPath
 	if _, err := Transfer(context.Background(), env.sourceAbs, env.sourceRel, env.final(), env.opts); err != nil {
 		t.Fatalf("Transfer with a failing third session: %v", err)
@@ -320,14 +324,22 @@ func TestSessionPoolLaterFailureDegrades(t *testing.T) {
 	if !bytes.Equal(got, patternBytes(96<<10)) {
 		t.Error("final content mismatch")
 	}
+	const ramp = DefaultDialConcurrency
 	failed := events.find(EventDialFailed)
-	if len(failed) != 1 || failed[0].Session != 2 || !failed[0].Ramp || !failed[0].Background {
-		t.Errorf("dial failures = %+v, want only background session 2", failed)
+	sessions := map[int]bool{}
+	for _, ev := range failed {
+		if !ev.Ramp || !ev.Background {
+			t.Errorf("dial failure %+v is not a background ramp dial", ev)
+		}
+		sessions[ev.Session] = true
 	}
-	if n := len(sftpArgvs(t, dir)); n != 3 {
-		t.Errorf("sftp dials = %d, want 3 (the ramp stops after the failure)", n)
+	if len(failed) != ramp || len(sessions) != ramp || !sessions[2] || !sessions[1+ramp] {
+		t.Errorf("dial failures = %+v, want background sessions 2..%d", failed, 1+ramp)
 	}
-	assertAllDead(t, dir, 3)
+	if n := len(sftpArgvs(t, dir)); n != 2+ramp {
+		t.Errorf("sftp dials = %d, want %d (the ramp stops after the failure)", n, 2+ramp)
+	}
+	assertAllDead(t, dir, 2+ramp)
 	if len(events.find(EventFirstWrite)) != 1 || len(events.find(EventFirstChunkWritten)) != 1 {
 		t.Error("first-write timing events missing or repeated")
 	}
@@ -496,8 +508,8 @@ func TestSessionPoolCancelDuringBackgroundDialReapsAll(t *testing.T) {
 }
 
 // TestSessionPoolCloseStopsPendingDial: when the work finishes before the
-// ramp does, Close aborts the dial in flight, reaps it, and dials nothing
-// more.
+// ramp does, Close aborts every dial in flight (DefaultDialConcurrency of
+// them), reaps them, and dials nothing more.
 func TestSessionPoolCloseStopsPendingDial(t *testing.T) {
 	dir := t.TempDir()
 	gate := filepath.Join(t.TempDir(), "never")
@@ -509,18 +521,22 @@ func TestSessionPoolCloseStopsPendingDial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the gated background dial to start", func() bool { return len(poolPids(t, dir)) >= 3 })
+	const started = 2 + DefaultDialConcurrency
+	waitFor(t, "the gated background dials to start", func() bool { return len(poolPids(t, dir)) >= started })
 	l.Release()
 	if err := p.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if n := len(poolPids(t, dir)); n != 3 {
-		t.Errorf("helpers started = %d, want 3 (no dial after Close)", n)
+	if n := len(poolPids(t, dir)); n != started {
+		t.Errorf("helpers started = %d, want %d (no dial after Close)", n, started)
 	}
 	if failed := events.find(EventDialFailed); len(failed) != 0 {
 		t.Errorf("dial aborted by Close reported as a failure: %+v", failed)
 	}
-	assertAllDead(t, dir, 3)
+	if st := p.Stats(); st.Established != 2 || st.Live != 0 {
+		t.Errorf("stats after Close = %+v, want 2 established, none live", st)
+	}
+	assertAllDead(t, dir, started)
 }
 
 // TestSessionPoolPreCancelledStartsNothing mirrors the WithClients
