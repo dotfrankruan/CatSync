@@ -159,6 +159,19 @@ Raw `--delete` is rejected; choose `copy` or `sync` explicitly.
 **Parallelism.** `--jobs` bounds concurrent files/batches; `--streams` bounds
 SFTP sessions for one large file. Both default to 4 and are capped at 64.
 
+**Stages at the same time.** New small files (rsync batches, or native SFTP
+without rsync) and new large files (native multistream) are copied at the same
+time, so a run takes about as long as its longest stage instead of the sum.
+This happens automatically when no connection can prompt: always with
+`--transport daemon`, and over SSH when a `ssh -o BatchMode=yes host true`
+check succeeds (agent, unencrypted key, certificate). While stages overlap,
+every ssh CatSync starts uses BatchMode, and rsync batches plus SFTP sessions
+share `min(--jobs × --streams, 64)` connections (16 with the defaults); each
+stage keeps its own `--jobs` limit. If the check fails, the stages run one
+after another as before and the output says so. Existing files (the
+conservative rsync stage), `sync`'s deleting mirror pass, and verification
+always run after the new-file stages.
+
 The native stage dials its SFTP sessions once and shares them across files:
 at most `min(large files, --jobs) × --streams` sessions, capped at 64. A plan
 that asks for more (for example `--jobs 8 --streams 16`) prints one warning
@@ -223,6 +236,13 @@ one session per concurrent file.
 A password-only account sees one failed BatchMode login in the server log
 for each native stage that copies files, and again for each
 `--on-auth-failure retry` attempt.
+
+When the new-file stages overlap ("Stages at the same time" above), the
+BatchMode check already ran once for the whole run, so none of the steps
+above can prompt: every SFTP session of every pool, the first included, is
+opened with `-o BatchMode=yes`, there is no per-stage BatchMode check, and
+there are no up-front (prompting) sessions. Each login also waits for a free
+slot in the run's connection budget before it starts.
 
 ### SSH connection sharing
 
@@ -467,7 +487,9 @@ catsync copy ./data user@host:/srv/data
 
 If credentials expire mid-run, the default fails with a resumable run. Use
 `--on-auth-failure retry` to pause, renew credentials, and retry the stage on a
-terminal:
+terminal. When stages run at the same time, the question waits until all of
+them have stopped and is asked once; the failed stages are then retried one at
+a time:
 
 ```bash
 catsync copy --on-auth-failure retry ./data user@host:/srv/data
@@ -487,6 +509,7 @@ bypasses SSH authentication.
 | Large file planned for rsync | Native multistream handles new files only. Existing/unknown destinations use rsync. |
 | `rsync: unrecognized option '--acls'` on macOS | System rsync is openrsync. Install GNU rsync and put it first in `PATH`. |
 | `sync` refuses to delete | Reconciliation only starts after every transfer stage succeeds. |
+| `stages: ssh may need interactive input (BatchMode probe failed); running transfer stages one after another` | SSH needs a password, passphrase, PIN, or host-key confirmation, so small and large files are copied one stage after the other. Load the key into an agent (or accept the host key once) to let them overlap. |
 | `corrupt run state ... unknown field "transport"` | An older `catsync` in `PATH` is reading newer state. Check `command -v catsync` / `catsync version`; upgrade all clients sharing the state dir. |
 | `sshd` or `sftp-server` missing | Fix the remote OpenSSH setup; CatSync never installs system tools. |
 | Daemon handoff did not detach | Remote lacks `setsid`, or the server is older. The warning explains the fallback. |
@@ -527,8 +550,8 @@ Values are never printed. `CATSYNC_FPSYNC`, `CATSYNC_FPART`, and
 - File lists use NUL-delimited stdin.
 - Remote paths in shell snippets are single-quote escaped.
 - SSH host-key checking is never disabled.
-- No destination path has two writers: one owner per path, sequential stages,
-  and disjoint small-file batches.
+- No destination path has two writers: one owner per path, stages that run at
+  the same time own disjoint new files, and small-file batches are disjoint.
 - `copy` never deletes; `sync` deletion is delayed until after successful
   transfer and checksum reconciliation.
 - CatSync never reads or prints credentials or private keys.

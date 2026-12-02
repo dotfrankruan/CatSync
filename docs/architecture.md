@@ -1,15 +1,18 @@
 # CatSync architecture
 
 CatSync is a local orchestrator. It discovers a source tree, plans one backend
-per path, runs the transfer in sequential stages with bounded parallelism, and
-verifies the result. The default transport uses only the system `ssh` and
+per path, runs the transfer stages with bounded parallelism (the stages that
+write new files at the same time when no connection can prompt), and verifies
+the result. The default transport uses only the system `ssh` and
 `rsync`; the optional daemon transport replaces the remote data path with a
 one-shot `catsyncd` and pinned mutual TLS.
 
 - **One owner per path.** Backends are immutable for a run, so two programs
   never write the same destination file.
-- **Stages are sequential.** Parallelism happens inside a stage, not between
-  stages that could race for destination metadata.
+- **Stages never share a path.** The stages that only create new files
+  (native-small, parallel-rsync, native-large) may run at the same time; the
+  conservative rsync stage, which also sets directory attributes, runs after
+  them, and the deleting mirror pass and verification run last.
 - **State is crash-aware.** Run state is atomic; native chunks are checkpointed
   after durability; destination locks are kernel advisory locks.
 - **Copy is safe by default.** Only `sync` can delete, and only after every
@@ -54,17 +57,80 @@ directory-root model.
    NUL-delimited GNU-find manifest.
 2. **Collect metadata** for the receiving side.
 3. **Persist the plan** and original working directory.
-4. **Small-file stage:** deterministic disjoint batches, safe parent creation,
-   then up to `--jobs` concurrent rsync processes.
-5. **Large-file stage:** native multistream for new large files.
-6. **Conservative stage:** rsync for existing/uncertain files.
-7. **Mirror stage** (`sync` only): full-tree archive reconciliation with
-   delayed deletion.
-8. **Verify** by size and optionally SHA-256, then save terminal state.
+4. **New-file stages**, at the same time when allowed (see
+   [Stage overlap](#stage-overlap)):
+   - **native-small:** native SFTP for new small files when rsync is missing;
+   - **parallel-rsync:** deterministic disjoint batches, safe parent
+     creation, then up to `--jobs` concurrent rsync processes;
+   - **native-large:** native multistream for new large files.
+5. **Conservative stage:** rsync for existing/uncertain files and for large
+   files native-large handed over.
+6. **Mirror stage** (`sync` only, and only when every earlier stage
+   succeeded): full-tree archive reconciliation with delayed deletion.
+7. **Verify** by size and optionally SHA-256, then save terminal state.
 
-Stages 4–6 do not delete. If remote metadata collection fails, auto mode routes
+Stages 4–5 do not delete. A failed stage is recorded and the other stages
+still run; only cancellation stops the run. If remote metadata collection fails, auto mode routes
 regular files to rsync. A failed upload destination manifest can fall back to
 rsync; a failed remote source manifest for a download fails closed.
+
+### Stage overlap
+
+The planner gives every path exactly one owner, so stages never write the same
+file. The ordering rules are about everything else they share:
+
+| Stage | Runs | Why |
+| --- | --- | --- |
+| native-small | with the other new-file stages | Creates new files only; its parents come from its own `mkdir -p`. |
+| parallel-rsync | with the other new-file stages, after native-small's routing decision | Uses `--no-implied-dirs`, so it creates files without touching directory attributes. native-small hands never-started files to it when the server lacks `hardlink@openssh.com`, so it waits for that decision (one hardlink probe). |
+| native-large | with the other new-file stages | Creates new files only. |
+| rsync (conservative) | after all three | It receives the large files native-large reroutes, and for uploads it creates implied parent directories and sets their mode and mtime, which could make a directory read-only under a running native write or be undone by one. Running it last keeps the final directory state the same as before. |
+| mirror-reconcile | after every transfer stage, `sync` only, only if none failed | The only stage that deletes; its full archive pass also repairs directory times. |
+| verification | last | Checks what the transfer stages wrote. |
+
+Directory mtimes: new-file stages that write into the same directory change
+its mtime in whatever order they finish. `copy` never promised directory times
+(only the conservative stage's implied directories get them, and it still runs
+last); `sync`'s final archive pass sets every directory's time.
+
+**Prompt-safety rule.** The new-file stages overlap only when nothing they
+start can ask for input:
+
+- The daemon transport never prompts (rsync goes through the local rsh agent,
+  SFTP and metadata over the data connection).
+- On the SSH transport, CatSync first runs one `ssh -o BatchMode=yes host true`
+  probe. If it succeeds, every ssh started while the stages overlap (rsync's
+  `-e` transport, every SFTP session including a pool's first, and the
+  `mkdir`/manifest helpers) carries `-o BatchMode=yes`, so a credential that
+  expires mid-run makes a connection fail instead of prompting. If the probe
+  fails, the stages run one after another exactly as before, and the
+  [SFTP session lifecycle](#sftp-session-lifecycle) rules apply.
+- `--on-auth-failure retry` never prompts while stages overlap. A stage that
+  fails authentication is retried after every overlapping stage returned:
+  one prompt covers all failed stages, which then rerun one at a time with
+  the sequential connection behavior.
+
+The probe runs only when at least two new-file stages have work.
+
+**Connection budget.** While the stages overlap, the rsync processes of
+parallel-rsync and the SFTP sessions of both native pools share one budget of
+`min(--jobs × --streams, 64)` connections. That is the number `--jobs ×
+--streams` has always described as the run's connection estimate, and no
+single stage needs more on its own, so a stage that runs alone is never
+throttled. parallel-rsync reserves its batch slots (at most `--jobs`, leaving
+at least one for each native pool) before any stage starts, and returns slots
+as its last batches finish. Every SFTP dial waits for a free slot, so the
+pools ramp up into whatever the batches leave and grow as they finish. Each
+stage keeps its own `--jobs` limit. Short helper calls (`mkdir`, manifest, the
+probe) are not counted, as before. `connectionPeak` (the plan-time warning)
+and the daemon capacity check use the summed peak of the overlapping stages
+(the daemon check already summed both SFTP pools and the rsync exec channels).
+
+**Interruption and resume.** Cancelling the run cancels every overlapping
+stage. Running tasks return to pending (native files keep their checkpoints,
+rsync its partial files), the run is saved once as interrupted, and resume
+applies the same rules to what is left. The run-state format is
+unchanged.
 
 ## Transfer backends
 
@@ -96,7 +162,10 @@ durable ranges, and fails closed if the identity no longer matches.
 #### SFTP session lifecycle
 
 Each native stage (native-large and native-small, uploads and downloads) owns
-one shared session pool (`multistream.SessionPool`) for the whole stage:
+one shared session pool (`multistream.SessionPool`) for the whole stage. The
+rules below are for stages that run on their own; while stages overlap, every
+pool dial uses BatchMode from the first session on and waits for a slot in
+the run's connection budget (see [Stage overlap](#stage-overlap)):
 
 - **Size.** `min(files, --jobs) × --streams`, capped at 64
   (`MaxSFTPStreams`); native-small uses one stream per file. The stage never
