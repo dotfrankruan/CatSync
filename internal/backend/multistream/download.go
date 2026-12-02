@@ -59,8 +59,8 @@ func Download(ctx context.Context, remoteSource, sourceRel, localFinal string, o
 		return nil, fmt.Errorf("multistream: save initial download checkpoint: %w", err)
 	}
 	spec := LocalTempSpec{FinalPath: localFinal, TempPath: tempPath, Size: size}
-	err = opts.SFTP.WithClients(ctx, opts.Streams, func(clients []*sftp.Client) error {
-		fi, err := clients[0].Lstat(remoteSource)
+	err = opts.withLease(ctx, func(lease *Lease) error {
+		fi, err := lease.Primary().Lstat(remoteSource)
 		if err != nil || !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 || fi.Size() != int64(size) {
 			if err == nil {
 				err = fmt.Errorf("source is not the planned regular file")
@@ -71,7 +71,7 @@ func Download(ctx context.Context, remoteSource, sourceRel, localFinal string, o
 		if err != nil {
 			return err
 		}
-		return copyAndPublishDownload(ctx, remoteSource, fi.Mode().Perm(), chunks, ckpt, spec, local, &opts, clients)
+		return copyAndPublishDownload(ctx, remoteSource, fi.Mode().Perm(), chunks, ckpt, spec, local, &opts, lease)
 	})
 	if err != nil {
 		return nil, err
@@ -122,8 +122,8 @@ func ResumeDownload(ctx context.Context, remoteSource, sourceRel, checkpointPath
 		}
 		return &TransferResult{Published: true, Recovered: true, TempPath: ckpt.TempPath, CheckpointPath: checkpointPath}, nil
 	}
-	err = opts.SFTP.WithClients(ctx, opts.Streams, func(clients []*sftp.Client) error {
-		fi, err := clients[0].Lstat(remoteSource)
+	err = opts.withLease(ctx, func(lease *Lease) error {
+		fi, err := lease.Primary().Lstat(remoteSource)
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() != int64(ckpt.Size) {
 			if err == nil {
 				err = fmt.Errorf("source is not the planned regular file")
@@ -134,7 +134,7 @@ func ResumeDownload(ctx context.Context, remoteSource, sourceRel, checkpointPath
 		if err != nil {
 			return err
 		}
-		return copyAndPublishDownload(ctx, remoteSource, fi.Mode().Perm(), chunks, ckpt, spec, local, &opts, clients)
+		return copyAndPublishDownload(ctx, remoteSource, fi.Mode().Perm(), chunks, ckpt, spec, local, &opts, lease)
 	})
 	if err != nil {
 		return nil, err
@@ -142,14 +142,25 @@ func ResumeDownload(ctx context.Context, remoteSource, sourceRel, checkpointPath
 	return &TransferResult{Published: true, TempPath: ckpt.TempPath, CheckpointPath: checkpointPath}, nil
 }
 
-func copyAndPublishDownload(ctx context.Context, remoteSource string, mode os.FileMode, chunks []Chunk, ckpt *Checkpoint, spec LocalTempSpec, local *os.File, opts *TransferOptions, clients []*sftp.Client) error {
-	readers, err := OpenRemoteReaderPool(RemoteSourceSpec{Path: remoteSource, Size: ckpt.Size}, clients)
+// copyAndPublishDownload starts reading through the lease's primary session;
+// every other session joins the reader pool as it is assigned. Joining stops
+// before CloseAll, so it covers every handle that was added.
+func copyAndPublishDownload(ctx context.Context, remoteSource string, mode os.FileMode, chunks []Chunk, ckpt *Checkpoint, spec LocalTempSpec, local *os.File, opts *TransferOptions, lease *Lease) error {
+	readers, err := openRemoteReaderPoolSessions(RemoteSourceSpec{Path: remoteSource, Size: ckpt.Size},
+		[]*sftp.Client{lease.Primary()}, []int{lease.PrimaryIndex()})
 	if err != nil {
 		_ = local.Close()
 		return err
 	}
+	stopJoin := lease.Follow(func(session int, c *sftp.Client) {
+		if err := readers.AddClient(c, session); err != nil && !errors.Is(err, ErrReaderPoolClosed) {
+			opts.SFTP.emit(opts.started, SessionEvent{Kind: EventHandleJoinFailed, Session: session, Err: err})
+		}
+	})
+	defer stopJoin()
+	firstChunk := opts.firstChunkHook()
 	copyErr := Copy(ctx, readers, local, ckpt.Size, chunks, CopyOptions{
-		Workers: opts.Workers, Completed: ckpt.CompletedSet(), OnProgress: opts.OnProgress,
+		Workers: opts.Workers, Completed: ckpt.CompletedSet(), OnProgress: opts.progressHook(),
 		OnComplete: func(chunk Chunk) error {
 			if err := local.Sync(); err != nil {
 				return fmt.Errorf("multistream: sync local chunk %d: %w", chunk.Index, err)
@@ -160,12 +171,14 @@ func copyAndPublishDownload(ctx context.Context, remoteSource string, mode os.Fi
 			if err := ckpt.Save(opts.CheckpointPath); err != nil {
 				return err
 			}
+			firstChunk()
 			if opts.OnChunkComplete != nil {
 				opts.OnChunkComplete(len(ckpt.Completed), len(chunks))
 			}
 			return nil
 		},
 	})
+	stopJoin()
 	readerCloseErr := readers.CloseAll()
 	if copyErr != nil {
 		_ = local.Close()

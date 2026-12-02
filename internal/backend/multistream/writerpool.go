@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"sync"
 
 	"github.com/pkg/sftp"
@@ -23,7 +24,8 @@ var (
 // opened through one SFTP session.
 type poolWriter struct {
 	file    remoteFile
-	session int
+	session int  // pool-wide session index, reported by UsedSessions
+	pos     int  // position in RemoteWriterPool.all
 	lent    bool // set when this writer was borrowed at least once
 }
 
@@ -32,13 +34,22 @@ type poolWriter struct {
 // object. Writes borrow a handle from a bounded channel — never
 // concurrently re-entered, never busy-waiting. Memory stays
 // O(streams × fixed buffer): no per-file allocations.
+//
+// Handles may be added after open (AddClient) while writes are running, so
+// a transfer can start on its first session and pick up sessions as they
+// come up. SyncAll, CloseAll, and UsedSessions cover every handle that was
+// actually added.
 type RemoteWriterPool struct {
+	spec        RemoteTempSpec
 	writers     chan poolWriter
 	all         []poolWriter
 	done        chan struct{}
 	outstanding sync.WaitGroup
 	mu          sync.Mutex
 	closed      bool
+	// poison, once set, fails every later write: a handle that joined late
+	// found the temp no longer matching the plan.
+	poison error
 }
 
 // OpenRemoteWriterPool opens one independent O_WRONLY handle per client to
@@ -57,6 +68,12 @@ func OpenRemoteWriterPool(spec RemoteTempSpec, clients []*sftp.Client) (*RemoteW
 }
 
 func openRemoteWriterPool(spec RemoteTempSpec, ops []remoteOps) (*RemoteWriterPool, error) {
+	return openRemoteWriterPoolSessions(spec, ops, nil)
+}
+
+// openRemoteWriterPoolSessions is openRemoteWriterPool with explicit
+// pool-wide session indexes; nil means 0..len(ops)-1.
+func openRemoteWriterPoolSessions(spec RemoteTempSpec, ops []remoteOps, sessions []int) (*RemoteWriterPool, error) {
 	if err := spec.validate(); err != nil {
 		return nil, err
 	}
@@ -69,30 +86,100 @@ func openRemoteWriterPool(spec RemoteTempSpec, ops []remoteOps) (*RemoteWriterPo
 	if err := checkResumeTarget(ops[0], spec); err != nil {
 		return nil, err
 	}
+	if len(ops) > MaxSFTPStreams {
+		return nil, fmt.Errorf("%w: %d sessions exceed %d", ErrInvalidRemoteTemp, len(ops), MaxSFTPStreams)
+	}
 	p := &RemoteWriterPool{
-		writers: make(chan poolWriter, len(ops)),
+		spec: spec,
+		// Room for handles that join later; the channel never holds more
+		// than len(all) entries, so returning a handle never blocks.
+		writers: make(chan poolWriter, MaxSFTPStreams),
 		done:    make(chan struct{}),
 	}
 	for i, o := range ops {
-		f, err := o.OpenFile(spec.TempPath, os.O_WRONLY)
+		session := i
+		if sessions != nil {
+			session = sessions[i]
+		}
+		f, err := openTempHandle(o, spec, session)
 		if err != nil {
 			p.closeAllQuietly()
-			return nil, fmt.Errorf("multistream: session %d: open temp: %w", i, err)
+			return nil, err
 		}
-		fi, err := f.Stat()
-		if err != nil || !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 || fi.Size() != int64(spec.Size) {
-			_ = f.Close()
-			p.closeAllQuietly()
-			if err == nil {
-				err = fmt.Errorf("%w: session %d: temp is not the expected regular file of %d bytes", ErrRemoteTempMismatch, i, spec.Size)
-			}
-			return nil, fmt.Errorf("multistream: session %d: stat temp: %w", i, err)
-		}
-		w := poolWriter{file: f, session: i}
+		w := poolWriter{file: f, session: session, pos: len(p.all)}
 		p.all = append(p.all, w)
 		p.writers <- w
 	}
 	return p, nil
+}
+
+// openTempHandle opens one O_WRONLY handle and re-checks that it is the
+// planned regular file.
+func openTempHandle(o remoteOps, spec RemoteTempSpec, session int) (remoteFile, error) {
+	f, err := o.OpenFile(spec.TempPath, os.O_WRONLY)
+	if err != nil {
+		return nil, fmt.Errorf("multistream: session %d: open temp: %w", session, err)
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 || fi.Size() != int64(spec.Size) {
+		_ = f.Close()
+		if err == nil {
+			err = fmt.Errorf("%w: session %d: temp is not the expected regular file of %d bytes", ErrRemoteTempMismatch, session, spec.Size)
+		}
+		return nil, fmt.Errorf("multistream: session %d: stat temp: %w", session, err)
+	}
+	return f, nil
+}
+
+// AddClient opens one more handle to the temp through client (a session
+// that came up after the pool opened) and starts lending it. The handle is
+// validated exactly like the initial ones. A handle that finds the temp no
+// longer matching the plan poisons the pool: every later write fails with
+// that error, so the transfer stops instead of finishing on a changed
+// object. Any other open failure only means the pool continues without that
+// session.
+func (p *RemoteWriterPool) AddClient(client *sftp.Client, session int) error {
+	if client == nil {
+		return fmt.Errorf("%w: nil sftp client at session %d", ErrInvalidRemoteTemp, session)
+	}
+	return p.addOps(clientOps{client}, session)
+}
+
+func (p *RemoteWriterPool) addOps(o remoteOps, session int) error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return ErrWriterPoolClosed
+	}
+	if len(p.all) >= cap(p.writers) {
+		p.mu.Unlock()
+		return fmt.Errorf("multistream: writer pool already holds %d handles", len(p.all))
+	}
+	p.mu.Unlock()
+	f, err := openTempHandle(o, p.spec, session)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err != nil {
+		if errors.Is(err, ErrRemoteTempMismatch) && p.poison == nil {
+			p.poison = err
+		}
+		return err
+	}
+	if p.closed || len(p.all) >= cap(p.writers) {
+		_ = f.Close()
+		return ErrWriterPoolClosed
+	}
+	w := poolWriter{file: f, session: session, pos: len(p.all)}
+	p.all = append(p.all, w)
+	p.writers <- w // never blocks: capacity exceeds len(all) - 1
+	return nil
+}
+
+// snapshot returns the handles added so far.
+func (p *RemoteWriterPool) snapshot() []poolWriter {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]poolWriter(nil), p.all...)
 }
 
 // closeAllQuietly closes every opened handle, used when opening fails
@@ -115,6 +202,11 @@ func (p *RemoteWriterPool) WriteAt(b []byte, off int64) (int, error) {
 		p.mu.Unlock()
 		return 0, ErrWriterPoolClosed
 	}
+	if p.poison != nil {
+		err := p.poison
+		p.mu.Unlock()
+		return 0, err
+	}
 	p.outstanding.Add(1)
 	p.mu.Unlock()
 	defer p.outstanding.Done()
@@ -122,10 +214,10 @@ func (p *RemoteWriterPool) WriteAt(b []byte, off int64) (int, error) {
 	case w := <-p.writers:
 		p.mu.Lock()
 		w.lent = true
-		p.all[w.session].lent = true
+		p.all[w.pos].lent = true
 		p.mu.Unlock()
 		n, err := writeFully(w.file, b, off)
-		p.writers <- w // always room: the channel capacity equals the handle count
+		p.writers <- w // always room: the channel capacity exceeds the handle count
 		return n, err
 	case <-p.done:
 		return 0, ErrWriterPoolClosed
@@ -161,6 +253,12 @@ func (p *RemoteWriterPool) SyncAny() error {
 		p.mu.Unlock()
 		return ErrWriterPoolClosed
 	}
+	if p.poison != nil {
+		// Never confirm durability for an object that stopped matching.
+		err := p.poison
+		p.mu.Unlock()
+		return err
+	}
 	p.outstanding.Add(1)
 	p.mu.Unlock()
 	defer p.outstanding.Done()
@@ -179,10 +277,15 @@ func (p *RemoteWriterPool) SyncAny() error {
 func (p *RemoteWriterPool) SyncAll() error {
 	p.outstanding.Wait()
 	var first error
-	for _, w := range p.all {
+	for _, w := range p.snapshot() {
 		if err := w.file.Sync(); err != nil && first == nil {
 			first = err
 		}
+	}
+	if first == nil {
+		p.mu.Lock()
+		first = p.poison
+		p.mu.Unlock()
 	}
 	return first
 }
@@ -200,12 +303,19 @@ func (p *RemoteWriterPool) CloseAll() error {
 	p.mu.Unlock()
 	p.outstanding.Wait()
 	var first error
-	for _, w := range p.all {
+	for _, w := range p.snapshot() {
 		if err := w.file.Close(); err != nil && first == nil {
 			first = err
 		}
 	}
 	return first
+}
+
+// Handles reports how many handles the pool holds (initial plus added).
+func (p *RemoteWriterPool) Handles() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.all)
 }
 
 // UsedSessions returns the sorted indexes of sessions that were lent a
@@ -220,5 +330,6 @@ func (p *RemoteWriterPool) UsedSessions() []int {
 			out = append(out, w.session)
 		}
 	}
+	sort.Ints(out)
 	return out
 }

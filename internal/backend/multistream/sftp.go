@@ -75,6 +75,30 @@ type SFTPConfig struct {
 	// RemoteIdentity replaces the remote find-based exact source identity
 	// query used to bind a download to the planned size and mtime.
 	RemoteIdentity func(ctx context.Context, remotePath string) (size uint64, mtime time.Time, err error)
+	// OnEvent, when set, receives session-lifecycle and first-write timing
+	// events (see SessionEvent) from SessionPool and the transfer engine. It
+	// is diagnostic only: it may be called from background goroutines and
+	// must not block. When nil, no event is built and no clock is read.
+	OnEvent func(SessionEvent)
+}
+
+// batchModeArgv returns the Command argv with "-o BatchMode=yes" inserted
+// just before "-T" (after -6/-p, which keep their positions), so that ssh
+// fails instead of prompting for a password, passphrase, PIN, or host-key
+// confirmation. SessionPool uses it for every session it dials once data
+// may already be flowing.
+func batchModeArgv(argv []string) []string {
+	at := 1
+	for i, a := range argv {
+		if i > 0 && a == "-T" {
+			at = i
+			break
+		}
+	}
+	out := make([]string, 0, len(argv)+2)
+	out = append(out, argv[:at]...)
+	out = append(out, "-o", "BatchMode=yes")
+	return append(out, argv[at:]...)
 }
 
 // Command builds the ssh argv: ssh [-6] [-p N] [StreamSSHOptions] -T -s
@@ -170,6 +194,7 @@ type sftpSession struct {
 	cleanup   func() // releases non-SSH transport resources, at most once
 	closeRx   func() // closes the client's read end, exactly once
 	onSession func(int)
+	diag      *stderrTee // bounded ssh stderr prefix; nil for Dial sessions
 }
 
 // close tears the session down: the client's read end closes first so its
@@ -267,9 +292,22 @@ func (c SFTPConfig) startDialSession(ctx context.Context) (*sftpSession, error) 
 // runs in a goroutine so cancellation and early process death can
 // interrupt it.
 func (c SFTPConfig) startSession(ctx context.Context, argv []string) (*sftpSession, error) {
+	return c.startSessionQuiet(ctx, argv, false)
+}
+
+// startSessionQuiet is startSession with optional stderr capture: when quiet
+// is set, ssh's stderr is only kept in the bounded diagnostic buffer (and
+// appended to a failure's error) instead of being forwarded to c.Stderr, so
+// a session dialed in the background never writes to the terminal while
+// progress output is being drawn.
+func (c SFTPConfig) startSessionQuiet(ctx context.Context, argv []string, quiet bool) (*sftpSession, error) {
 	if c.Dial != nil {
 		return c.startDialSession(ctx)
 	}
+	return c.startSSHSession(ctx, argv, quiet)
+}
+
+func (c SFTPConfig) startSSHSession(ctx context.Context, argv []string, quiet bool) (*sftpSession, error) {
 	clientTx_r, clientTx_w, err := os.Pipe()
 	if err != nil {
 		return nil, fmt.Errorf("multistream: sftp transport pipe: %w", err)
@@ -283,7 +321,11 @@ func (c SFTPConfig) startSession(ctx context.Context, argv []string) (*sftpSessi
 	var rxOnce sync.Once
 	closeClientRx := func() { rxOnce.Do(func() { _ = sshRx_r.Close() }) }
 
-	diag := newStderrTee(c.Stderr)
+	forward := c.Stderr
+	if quiet {
+		forward = nil
+	}
+	diag := newStderrTee(forward)
 	h, err := process.StartInteractive(ctx, process.Spec{
 		Name:   argv[0],
 		Args:   argv[1:],
@@ -345,25 +387,38 @@ func (c SFTPConfig) startSession(ctx context.Context, argv []string) (*sftpSessi
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("multistream: sftp session interrupted: %w", err)
 		}
-		cause := hsErr
-		if cause == nil {
-			cause = waitErr
+		err := classifyHandshakeFailure(hsErr, waitErr, diag.text())
+		if quiet && !errors.Is(err, backend.ErrAuthentication) {
+			// The stderr was not shown to the user; carry it in the error.
+			if text := strings.TrimSpace(diag.text()); text != "" {
+				err = fmt.Errorf("%w (ssh: %s)", err, text)
+			}
 		}
-		if backend.AuthFailure(diag.text()) {
-			return nil, fmt.Errorf("%w: %v (ssh: %s)", backend.ErrAuthentication, cause, strings.TrimSpace(diag.text()))
-		}
-		if hsErr != nil && waitErr != nil {
-			return nil, fmt.Errorf("multistream: sftp handshake failed: %w; ssh: %v", hsErr, waitErr)
-		}
-		if hsErr != nil {
-			return nil, fmt.Errorf("multistream: sftp handshake failed: %w", hsErr)
-		}
-		if waitErr != nil {
-			return nil, fmt.Errorf("multistream: sftp transport: %w", waitErr)
-		}
-		return nil, errors.New("multistream: sftp handshake produced no client")
+		return nil, err
 	}
-	return &sftpSession{client: client, handle: h, closeRx: closeClientRx, onSession: c.OnSession}, nil
+	return &sftpSession{client: client, handle: h, closeRx: closeClientRx, onSession: c.OnSession, diag: diag}, nil
+}
+
+// classifyHandshakeFailure builds the error of an ssh session that never
+// produced an SFTP client.
+func classifyHandshakeFailure(hsErr, waitErr error, stderr string) error {
+	cause := hsErr
+	if cause == nil {
+		cause = waitErr
+	}
+	if backend.AuthFailure(stderr) {
+		return fmt.Errorf("%w: %v (ssh: %s)", backend.ErrAuthentication, cause, strings.TrimSpace(stderr))
+	}
+	if hsErr != nil && waitErr != nil {
+		return fmt.Errorf("multistream: sftp handshake failed: %w; ssh: %v", hsErr, waitErr)
+	}
+	if hsErr != nil {
+		return fmt.Errorf("multistream: sftp handshake failed: %w", hsErr)
+	}
+	if waitErr != nil {
+		return fmt.Errorf("multistream: sftp transport: %w", waitErr)
+	}
+	return errors.New("multistream: sftp handshake produced no client")
 }
 
 // MaxSFTPStreams caps one pool: the number of concurrent SFTP sessions over
@@ -375,6 +430,9 @@ const MaxSFTPStreams = 64
 // concurrently, so interactive password/PIN/host-key prompts never pile up
 // — and invokes fn with all of them once every handshake has succeeded. If
 // session N fails, the previous N-1 sessions are closed and reaped first.
+// It is the all-or-nothing primitive for short operations; file transfers
+// use SessionPool instead, which starts copying after the first session and
+// ramps up the rest.
 // Clients are callback-scoped: fn must not retain or use them after
 // returning, and every ssh process is reaped before return.
 //
