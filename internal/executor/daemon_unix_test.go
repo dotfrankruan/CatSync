@@ -306,6 +306,60 @@ func TestDaemonCapacityPrecheckFailsBeforeAnyWrite(t *testing.T) {
 	}
 }
 
+// The direct-TCP pre-flight check also counts the server's global MaxConns:
+// 4 files x 4 streams need 16 SFTP connections plus control RPC connections
+// (daemon.RPCConnBudget(4) = one per job plus one). A per-class SFTP budget
+// that fits must not hide a global budget that does not, and a budget that
+// passes the check must really be enough.
+func TestDaemonGlobalConnectionBudgetPrecheck(t *testing.T) {
+	sftpPath := daemon.ResolveSFTPPath("")
+	if sftpPath == "" {
+		t.Skip("sftp-server is not installed")
+	}
+	const sftpPeak, jobs = 16, 4
+	need := sftpPeak + daemon.RPCConnBudget(jobs)
+	for _, tc := range []struct {
+		maxConns int
+		wantErr  bool
+	}{
+		{need - 1, true},
+		{need, false},
+	} {
+		t.Run(fmt.Sprintf("max_conns_%d", tc.maxConns), func(t *testing.T) {
+			tr := &inProcDaemonTransport{t: t, sftpPath: sftpPath, limits: protocol.Limits{
+				MaxSFTPConns: 64, MaxExecConns: 8, MaxControlConns: 8, MaxPendingHandshake: 8, MaxConns: tc.maxConns}}
+			installDaemonTransport(t, tr)
+			local := t.TempDir()
+			for _, name := range []string{"a.bin", "b.bin", "c.bin", "d.bin"} {
+				writeDaemonFile(t, filepath.Join(local, name), 64<<10, time.Now())
+			}
+			remote := filepath.Join(t.TempDir(), "remote")
+			cfg := daemonTestConfig(t, target.LocalToRemote, local, remote, state.BackendMSCP, jobs, 4)
+			run, err := Sync(context.Background(), cfg)
+			if !tc.wantErr {
+				if err != nil {
+					if run != nil {
+						for _, task := range run.Tasks {
+							t.Logf("task %s: status=%s error=%s", task.Path, task.Status, task.Error)
+						}
+					}
+					t.Fatalf("Sync with MaxConns %d: %v", tc.maxConns, err)
+				}
+				if run.Status != state.StatusCompleted {
+					t.Fatalf("run = %s (%q)", run.Status, run.Error)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), protocol.CodeConnectionLimit) || !strings.Contains(err.Error(), "--max-conns") {
+				t.Fatalf("Sync = %v, want %s naming --max-conns", err, protocol.CodeConnectionLimit)
+			}
+			if _, statErr := os.Stat(remote); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("precheck failure wrote remote data: %v", statErr)
+			}
+		})
+	}
+}
+
 func TestDaemonNonUTF8PathRejected(t *testing.T) {
 	sftpPath := daemon.ResolveSFTPPath("")
 	if sftpPath == "" {
