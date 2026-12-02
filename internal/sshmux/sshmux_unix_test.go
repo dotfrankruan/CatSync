@@ -44,12 +44,27 @@ func newMuxHarness(t *testing.T, extraEnv ...string) *muxHarness {
 		ssh:    progs["ssh"],
 		log:    filepath.Join(t.TempDir(), "inv.jsonl"),
 		pidDir: t.TempDir(),
-		base:   t.TempDir(),
+		base:   shortTempDir(t),
 	}
 	h.env = append(mockexec.EnvScript(t.TempDir(), h.log), mockexec.EnvMuxPidDir+"="+h.pidDir)
 	h.env = append(h.env, extraEnv...)
 	t.Cleanup(h.killMasters)
 	return h
+}
+
+// shortTempDir returns a fresh private directory under defaultBaseDir
+// (/tmp), removed when the test ends. Control directories are created in
+// it: t.TempDir() lives under TMPDIR, which on macOS
+// (/var/folders/.../T/TestName.../NNN) is deep enough that the control
+// socket path exceeds maxControlPath, so Start would refuse it.
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp(defaultBaseDir(), "csmt-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
 }
 
 func (h *muxHarness) config() Config {
@@ -277,9 +292,45 @@ func TestSocketPathTooLong(t *testing.T) {
 }
 
 func TestDefaultBaseDirIsShort(t *testing.T) {
+	// macOS sets TMPDIR to a deep /var/folders/.../T/ path; the default
+	// must not follow it.
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), strings.Repeat("t", 80)))
 	base := defaultBaseDir()
 	// "catsync-" plus MkdirTemp's random suffix plus "/m".
 	if n := len(base) + len("/catsync-") + 10 + len("/m"); n > maxControlPath {
 		t.Errorf("default base %q yields %d-byte socket paths, over %d", base, n, maxControlPath)
+	}
+}
+
+// TestControlDirUnderSymlinkedBase: on macOS /tmp is a symlink to
+// /private/tmp. A base reached through a symlink is accepted and keeps its
+// short spelling in the socket path; only the control directory itself
+// must be a real directory (TestVerifyControlDirRejects).
+func TestControlDirUnderSymlinkedBase(t *testing.T) {
+	target := shortTempDir(t)
+	link := target + "-link"
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(link) })
+	h := newMuxHarness(t)
+	cfg := h.config()
+	cfg.BaseDir = link
+	m, err := Start(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Start under a symlinked base: %v", err)
+	}
+	if got := filepath.Dir(m.Dir()); got != link {
+		t.Errorf("control directory parent = %q, want the base as given (%q)", got, link)
+	}
+	fi, err := os.Lstat(m.Dir())
+	if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		t.Errorf("control directory is not a real directory: %v %v", fi, err)
+	}
+	if err := m.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(m.Dir()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("control dir still exists: %v", err)
 	}
 }

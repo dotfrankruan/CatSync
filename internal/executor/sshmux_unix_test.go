@@ -29,7 +29,7 @@ type muxEnv struct {
 
 func newMuxEnv(t *testing.T) *muxEnv {
 	t.Helper()
-	m := &muxEnv{t: t, base: t.TempDir(), pidDir: t.TempDir()}
+	m := &muxEnv{t: t, base: shortTempDir(t), pidDir: t.TempDir()}
 	old := sshMuxBaseDir
 	sshMuxBaseDir = m.base
 	t.Cleanup(func() {
@@ -41,6 +41,21 @@ func newMuxEnv(t *testing.T) *muxEnv {
 		}
 	})
 	return m
+}
+
+// shortTempDir returns a fresh private directory under /tmp, removed when
+// the test ends, for the control directories. t.TempDir() lives under
+// TMPDIR, which on macOS (/var/folders/.../T/TestName.../NNN) is deep
+// enough that sshmux refuses the control socket path as too long, and the
+// run would quietly proceed without a master.
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "cset-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
 }
 
 func (m *muxEnv) env() string { return mockexec.EnvMuxPidDir + "=" + m.pidDir }

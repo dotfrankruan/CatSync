@@ -37,7 +37,7 @@ func realSSH(t *testing.T) Config {
 		}
 		prog = wrapper
 	}
-	return Config{Program: prog, Host: host, BaseDir: t.TempDir()}
+	return Config{Program: prog, Host: host, BaseDir: shortTempDir(t)}
 }
 
 func realRun(m *Master, cfg Config, stderr *safeBuffer, cmd string) error {

@@ -430,7 +430,7 @@ func TestCloseAllNow(t *testing.T) {
 // TestCloseAllNowIsBounded: a master that never answers -O exit cannot
 // hold a dying process for longer than the timeout.
 func TestCloseAllNowIsBounded(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortTempDir(t)
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -517,7 +517,7 @@ func mkControlDir(t *testing.T, base, name string, mode os.FileMode) string {
 // TestSweepStale removes only abandoned catsync control directories.
 func TestSweepStale(t *testing.T) {
 	h, _ := newScriptedHarness(t, "")
-	base := t.TempDir()
+	base := shortTempDir(t)
 	deadSock := mkControlDir(t, base, "catsync-dead", 0o700)
 	staleSocket(t, filepath.Join(deadSock, "m"))
 	_ = os.WriteFile(filepath.Join(deadSock, "master.log"), nil, 0o600)
