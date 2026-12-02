@@ -52,6 +52,9 @@ type harness struct {
 	// probeFails makes the mock ssh reject the BatchMode no-prompt probe,
 	// as a configuration that needs a password or passphrase would.
 	probeFails bool
+	// probeSleepMS makes the mock ssh's BatchMode probe hang this long, like
+	// a security key waiting for a touch.
+	probeSleepMS int
 }
 
 func newHarness(t *testing.T) *harness {
@@ -165,7 +168,11 @@ func (h *harness) writeScript(tool, config string) {
 		if h.probeFails {
 			probeExit = "255"
 		}
-		config = "match=[ -L \nexit=0\n---\nmatch=" + discovery.NoPromptProbeCommand + "\nexit=" + probeExit + "\n---\n" + config
+		probe := "exit=" + probeExit + "\n"
+		if h.probeSleepMS > 0 {
+			probe = fmt.Sprintf("sleep_ms=%d\n%s", h.probeSleepMS, probe)
+		}
+		config = "match=[ -L \nexit=0\n---\nmatch=" + discovery.NoPromptProbeCommand + "\n" + probe + "---\n" + config
 	}
 	dir := filepath.Join(h.scriptDir, tool)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -302,6 +309,9 @@ func TestSyncAutoFreshDest(t *testing.T) {
 
 	cfg := h.configNative()
 	cfg.Verify = state.VerifyNone
+	// The large file's data waits until both of its --streams 2 handles
+	// exist, so its pool always dials both sessions.
+	cfg.Env = h.nativeEnv(mockexec.EnvSFTPHoldData + "=2")
 	run, err := Sync(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
@@ -380,12 +390,14 @@ func TestSyncAutoFreshDest(t *testing.T) {
 	if !fiFinal.ModTime().Equal(fiSrc.ModTime()) {
 		t.Errorf("final mtime = %v, want source mtime %v", fiFinal.ModTime(), fiSrc.ModTime())
 	}
-	// SFTP sessions happened. The small-file and large-file stages overlap
-	// here (the no-prompt probe succeeds), so the pool skips its own
-	// BatchMode probe and every session carries BatchMode.
+	// Exactly the large file's two sessions (--streams 2): the small-file
+	// and large-file stages overlap here (the no-prompt probe succeeds), so
+	// the pool is NoPrompt: no pool-level BatchMode probe session, and
+	// every session (session 0 included) carries BatchMode. The hardlink
+	// capability check runs on session 0.
 	sessions := sftpSessionInvocations(invs)
-	if len(sessions) < 1 {
-		t.Errorf("sftp sessions = %d, want at least 1", len(sessions))
+	if len(sessions) != 2 {
+		t.Errorf("sftp sessions = %d, want exactly 2 (the pool of --streams 2, no probe session)", len(sessions))
 	}
 	for _, inv := range sessions {
 		if !hasBatchMode(inv.Args) {
@@ -695,6 +707,9 @@ stdout_file=`+post+`
 
 	cfg := h.configNative()
 	cfg.Verify = state.VerifyNone
+	// big-new's data waits for both of its --streams 2 handles, so its pool
+	// always dials both sessions.
+	cfg.Env = h.nativeEnv(mockexec.EnvSFTPHoldData + "=2")
 	run, err := Sync(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
@@ -771,8 +786,16 @@ stdout_file=`+post+`
 	}
 	// No double writers: the destination path of the native file is only
 	// in the native stage, and the conservative rsync only got big-mod.
-	if got := len(sftpSessionInvocations(invs)); got < 1 {
-		t.Errorf("sftp sessions = %d, want at least 1", got)
+	// Its pool is NoPrompt while stages overlap: exactly its two sessions,
+	// no pool-level probe session, all with BatchMode.
+	sessions := sftpSessionInvocations(invs)
+	if len(sessions) != 2 {
+		t.Errorf("sftp sessions = %d, want exactly 2 (big-new's pool of --streams 2)", len(sessions))
+	}
+	for _, inv := range sessions {
+		if !hasBatchMode(inv.Args) {
+			t.Errorf("sftp session %q lacks BatchMode while stages overlap", inv.Args)
+		}
 	}
 }
 

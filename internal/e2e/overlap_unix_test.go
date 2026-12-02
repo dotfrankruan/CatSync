@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/dotfrankruan/CatSync/internal/backend/rsync"
 )
 
 // sshEvent is one CATSYNC_SSHH_TRACK line.
@@ -198,17 +200,23 @@ func TestProcessSSHOverlapInterruptThenResume(t *testing.T) {
 		t.Fatalf("resume exit=%d\nstdout=%s\nstderr=%s", code, stdout, stderr)
 	}
 	requireTreeEqual(t, src, dest)
+	// Nothing may be left behind: not a native temp (a file published and
+	// recorded complete when the interruption came has its temp removed on
+	// a bounded, non-prompting session, and resume's cleanup pass removes
+	// any that remain; a temp that was being created when the interruption
+	// came is removed before its transfer restarts), and not rsync's
+	// partial directory (rsync removes it once it is empty).
 	var leftovers []string
-	_ = filepath.Walk(dest, func(p string, fi os.FileInfo, err error) error {
-		if err == nil && (strings.HasPrefix(fi.Name(), ".catsync-tmp-") || fi.Name() == ".rsync-partial") {
+	err = filepath.Walk(dest, func(p string, fi os.FileInfo, err error) error {
+		if err == nil && (strings.HasPrefix(fi.Name(), ".catsync-tmp-") || fi.Name() == rsync.DefaultPartialDir) {
 			leftovers = append(leftovers, p)
 		}
-		return nil
+		return err
 	})
-	// A temp object can only remain from a file that completed right as
-	// the interruption cancelled its best-effort cleanup; its final file
-	// was compared above.
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(leftovers) > 0 {
-		t.Logf("best-effort cleanup leftovers after interruption: %v", leftovers)
+		t.Errorf("left behind after the interruption and resume: %v", leftovers)
 	}
 }

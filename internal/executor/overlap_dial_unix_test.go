@@ -76,6 +76,14 @@ func (l *poolEventLog) maxConcurrentDials(stage string) int {
 	return peak
 }
 
+// setRsyncLoginHold sets rsyncLoginHold for one test.
+func setRsyncLoginHold(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := rsyncLoginHold
+	rsyncLoginHold = d
+	t.Cleanup(func() { rsyncLoginHold = old })
+}
+
 // budgetResult captures the overlap budget when the stages returned.
 type budgetResult struct {
 	mu         sync.Mutex
@@ -132,6 +140,12 @@ func TestOverlapBudgetHoldsUnderConcurrentDials(t *testing.T) {
 	release := filepath.Join(t.TempDir(), "native-large-done")
 	h.scriptSSHFreshDest(h.writeManifest("post", manifestContent()))
 	h.writeScript("rsync", "track_log="+track+"\nwait_for="+release+"\nexit=0\n")
+
+	// The mock rsync prints nothing until native-large has finished, so
+	// each batch would count as logging in for the whole rsyncLoginHold:
+	// model a quick login instead, so the pools' concurrent dials are what
+	// this test measures.
+	setRsyncLoginHold(t, 50*time.Millisecond)
 
 	cfg := h.configNative()
 	cfg.Jobs, cfg.Streams = 3, 4

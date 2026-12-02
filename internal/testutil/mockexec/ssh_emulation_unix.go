@@ -7,10 +7,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -97,6 +99,18 @@ const EnvSFTPTrackLog = "MOCKEXEC_SFTP_TRACK_LOG"
 // a pool's concurrent background dials overlap in time.
 const EnvSFTPDialDelayMS = "MOCKEXEC_SFTP_DIAL_DELAY_MS"
 
+// EnvSSHLoginLog appends "start <pid>"/"end <pid>" lines (the track_log
+// format) around every emulated login: an SFTP session from its start until
+// it answers the handshake (after EnvSFTPDialDelayMS), and a controlled
+// helper command (touch, test, mkdir, and the source scripts) for its whole
+// run, after EnvSSHHelperDelayMS. Tests merge it with rsync's track_log to
+// measure the logins a run has in progress at once.
+const EnvSSHLoginLog = "MOCKEXEC_SSH_LOGIN_LOG"
+
+// EnvSSHHelperDelayMS makes every emulated helper command wait this many
+// milliseconds first, like the login round trip of a real ssh command.
+const EnvSSHHelperDelayMS = "MOCKEXEC_SSH_HELPER_DELAY_MS"
+
 // EnvSSHNative gates the ssh emulation: only with it set does the mock ssh
 // answer SFTP subsystem and controlled metadata commands against the local
 // filesystem. Without it the tool stays purely script-driven, so legacy
@@ -170,6 +184,15 @@ optionsDone:
 	if len(cmd) == 0 {
 		return 0, false
 	}
+	if !(len(cmd) == 1 && cmd[0] == "sftp") {
+		if login := os.Getenv(EnvSSHLoginLog); login != "" {
+			appendLine(login, "start")
+			defer appendLine(login, "end")
+		}
+		if ms := envPositive(EnvSSHHelperDelayMS); ms > 0 {
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+		}
+	}
 	switch {
 	case len(cmd) == 1 && cmd[0] == "sftp":
 		if os.Getenv(EnvSFTPRejectBatch) != "" && hasBatchMode(args[:i]) {
@@ -183,10 +206,28 @@ optionsDone:
 			appendLine(log, "start")
 			defer appendLine(log, "end")
 		}
+		login := os.Getenv(EnvSSHLoginLog)
+		if login != "" {
+			appendLine(login, "start")
+		}
 		if ms := envPositive(EnvSFTPDialDelayMS); ms > 0 {
 			// The login cost: the process is alive (and tracked) but has
-			// not answered the SFTP handshake yet.
-			time.Sleep(time.Duration(ms) * time.Millisecond)
+			// not answered the SFTP handshake yet. A dial aborted meanwhile
+			// (SIGTERM) still records the end of its login.
+			sigs := make(chan os.Signal, 1)
+			signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
+			select {
+			case <-time.After(time.Duration(ms) * time.Millisecond):
+				signal.Stop(sigs)
+			case <-sigs:
+				if login != "" {
+					appendLine(login, "end")
+				}
+				return 143, true
+			}
+		}
+		if login != "" {
+			appendLine(login, "end")
 		}
 		if os.Getenv(EnvSFTPNoExt) != "" {
 			return serveInMemNoExt(), true
