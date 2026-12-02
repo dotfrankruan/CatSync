@@ -37,6 +37,13 @@ Commands:
   resume    resume an interrupted run
   status    show the status of a run
   version   print the catsync version
+  completion  print a shell completion script (bash, zsh, fish)
+
+Examples:
+  catsync plan ./data user@host:/srv/data      preview what would transfer
+  catsync copy ./data user@host:/srv/data      upload without deleting anything
+  catsync sync user@host:/srv/data ./data      exact mirror (deletes extras)
+  catsync resume                               continue the latest interrupted run
 
 Run 'catsync <command> -h' for command-specific options.
 `
@@ -62,6 +69,8 @@ func Run(args []string, stdout, stderr io.Writer, version string) int {
 		return runTransferCommand(name, rest, stdout, stderr)
 	case "resume", "status":
 		return runStateCommand(name, rest, stdout, stderr)
+	case "completion":
+		return runCompletionCommand(rest, stdout, stderr)
 	case "version", "-version", "--version":
 		fmt.Fprintf(stdout, "catsync %s\n", version)
 		return ExitOK

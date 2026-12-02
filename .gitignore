@@ -9,3 +9,4 @@
 /.gotmp/
 __pycache__/
 *.pyc
+coverage.out

@@ -8,7 +8,7 @@ GO ?= go
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 
-.PHONY: build test check cross release platforms clean install uninstall brew-formula
+.PHONY: build test check lint cover vuln cross release platforms clean install uninstall brew-formula
 
 build:
 	$(GO) build -ldflags "$(LDFLAGS)" -o bin/catsync ./cmd/catsync
@@ -21,6 +21,16 @@ check:
 	@test -z "$$(gofmt -l .)" || { gofmt -l .; exit 1; }
 	$(GO) vet ./...
 	$(GO) test -race ./...
+
+lint:
+	golangci-lint run ./...
+
+cover:
+	$(GO) test -coverprofile=coverage.out ./...
+	$(GO) tool cover -func=coverage.out | tail -n 1
+
+vuln:
+	$(GO) run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
 # Every platform the release workflow publishes.
 PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64

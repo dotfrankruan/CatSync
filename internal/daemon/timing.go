@@ -32,6 +32,11 @@ func newTimingRecorder() *timingRecorder {
 	if err != nil {
 		return nil
 	}
+	// O_CREATE honors the mode only for new files; tighten pre-existing ones.
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return nil
+	}
 	return &timingRecorder{file: f, enc: json.NewEncoder(f)}
 }
 

@@ -197,15 +197,6 @@ func (c *Client) quicStreamRequest(ctx context.Context, path string, req any) (i
 	return st, nil
 }
 
-// quicStreamBody adapts a control stream to io.ReadCloser for NDJSON.
-type quicStreamBody struct{ st *quic.Stream }
-
-func (q *quicStreamBody) Read(p []byte) (int, error) { return q.st.Read(p) }
-func (q *quicStreamBody) Close() error {
-	q.st.CancelRead(0)
-	return nil
-}
-
 func newQuicStreamBody(rw io.ReadWriteCloser) io.ReadCloser {
 	return &genericReadCloser{r: rw}
 }

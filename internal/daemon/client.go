@@ -219,11 +219,10 @@ func (s *sshControlSession) StderrTail() string { return s.tail.String() }
 
 // tailWriter keeps the last max bytes and optionally forwards to a writer.
 type tailWriter struct {
-	mu     sync.Mutex
-	w      io.Writer
-	max    int
-	buf    []byte
-	buffer []byte
+	mu  sync.Mutex
+	w   io.Writer
+	max int
+	buf []byte
 }
 
 func (t *tailWriter) Write(p []byte) (int, error) {
@@ -915,7 +914,6 @@ func (c *Client) streamNDJSON(ctx context.Context, path string, req any, onRecor
 // and rejects truncation, records after end, and count mismatches.
 func consumeNDJSON(c *Client, body io.ReadCloser, path string, onRecord func(kind string, line []byte) error) (int, error) {
 	br := bufio.NewReaderSize(body, 4096)
-	count := -1
 	for {
 		line, readErr := readStreamLine(br)
 		if readErr != nil {
@@ -936,11 +934,6 @@ func consumeNDJSON(c *Client, body io.ReadCloser, path string, onRecord func(kin
 			if err := strictjson.Decode(line, &end, strictjson.Limits{MaxBytes: protocol.MaxControlLineBytes, MaxDepth: 32}); err != nil {
 				return 0, err
 			}
-			if count < 0 {
-				count = end.Count
-			} else if count != end.Count {
-				return 0, protocol.NewError(protocol.CodeManifestIncomplete, "%s end count mismatch", path)
-			}
 			// Nothing may follow the end record: a trailing entry would
 			// mean the stream is not the one that was validated.
 			tail, _ := io.ReadAll(io.LimitReader(br, 1024))
@@ -955,9 +948,6 @@ func consumeNDJSON(c *Client, body io.ReadCloser, path string, onRecord func(kin
 			}
 			return 0, protocol.NewError(rec.Code, "%s", rec.Message)
 		default:
-			if count >= 0 {
-				return 0, protocol.NewError(protocol.CodeManifestIncomplete, "%s produced records after end", path)
-			}
 			if err := onRecord(envelope.Type, line); err != nil {
 				return 0, err
 			}
