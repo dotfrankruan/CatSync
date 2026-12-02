@@ -164,14 +164,18 @@ without rsync) and new large files (native multistream) are copied at the same
 time, so a run takes about as long as its longest stage instead of the sum.
 This happens automatically when no connection can prompt: always with
 `--transport daemon`, and over SSH when a `ssh -o BatchMode=yes host true`
-check succeeds (agent, unencrypted key, certificate). While stages overlap,
-every ssh CatSync starts uses BatchMode, and rsync batches plus SFTP sessions
-share `min(--jobs × --streams, 64)` connections (16 with the defaults); each
-stage keeps its own `--jobs` limit. At most 4 logins are in progress at
-once across the whole run (rsync batches, SFTP sessions, and the short ssh
-commands together; over daemon TCP, at most half of catsyncd's
-`--max-pending-handshakes`, and never more than 4), so the overlap stays below
-sshd's default `MaxStartups` of 10; an rsync batch whose connection the
+check succeeds (agent, unencrypted key, certificate). The check logs in like
+the data streams: with `--ssh-mux auto` it carries the same
+`-o ControlMaster=no -o ControlPath=none`, so CatSync's own master (which
+authenticated before planning) cannot make it pass for a password-only login.
+While stages overlap, every ssh CatSync starts uses BatchMode, and rsync
+batches plus SFTP sessions share `min(--jobs × --streams, 64)` connections
+(16 with the defaults); each stage keeps its own `--jobs` limit. At most 4
+logins are in progress at once across the whole run (rsync batches, SFTP
+sessions, and the short ssh commands that connect directly; a short command
+that runs on CatSync's master is no login; over daemon TCP, at most half of
+catsyncd's `--max-pending-handshakes`, and never more than 4), so the overlap
+stays below sshd's default `MaxStartups` of 10; an rsync batch whose connection the
 server closed before it logged in is started again, up to twice. If the check
 fails, or has not finished after 15 seconds (usually a security key waiting
 for a touch, which BatchMode does not stop), the stages run one after another
@@ -197,9 +201,11 @@ a native stage, CatSync guarantees:
   alone answers the server capability check, so a stage that falls back to
   rsync costs one SFTP login.
 - Before the first file starts, a second session is opened with
-  `-o BatchMode=yes`. If it logs in (agent, unencrypted key, certificate, or
-  a `ControlMaster` of your own from `ssh_config`), the other sessions are opened in the background with
-  BatchMode while files copy; ssh then fails instead of asking for a password,
+  `-o BatchMode=yes` and the same `--ssh-mux` opt-out as every data stream.
+  If it logs in (agent, unencrypted key, certificate, or a `ControlMaster` of
+  your own from `ssh_config`), the other sessions are opened in the
+  background with BatchMode while files copy; ssh then fails instead of
+  asking for a password,
   passphrase, or host-key confirmation. Up to 4 of these background logins
   run at the same time (below sshd's default `MaxStartups` of 10
   unauthenticated connections). The daemon transport, which never prompts,
@@ -296,7 +302,10 @@ ssh [-6] [-p N] -o ControlMaster=yes -o ControlPath=/tmp/catsync-XXXX/m \
   happens if the master failed to start, exited, or died, or if the server
   refuses a session. A direct connection authenticates on its own and **may
   prompt during progress** (passwords, passphrases without an agent, hardware
-  keys, MFA). CatSync handles the cases like this:
+  keys, MFA), except while transfer stages overlap: then every command
+  carries `-o BatchMode=yes`, its direct connection included, and fails
+  instead of prompting, and only direct connections count toward the run's
+  login limit. CatSync handles the cases like this:
   - A refused session ("Session open refused by peer") lowers the limit of
     concurrent shared commands by one. A refusal when that limit is already
     one stops sharing for the rest of the run.
@@ -527,8 +536,8 @@ bypasses SSH authentication.
 | Large file planned for rsync | Native multistream handles new files only. Existing/unknown destinations use rsync. |
 | `rsync: unrecognized option '--acls'` on macOS | System rsync is openrsync. Install GNU rsync and put it first in `PATH`. |
 | `sync` refuses to delete | Reconciliation only starts after every transfer stage succeeds. |
-| `stages: ssh may need interactive input (BatchMode probe failed); running transfer stages one after another` | SSH needs a password, passphrase, PIN, or host-key confirmation, so small and large files are copied one stage after the other. Load the key into an agent (or accept the host key once) to let them overlap. |
-| `stages: ssh did not finish a BatchMode login within 15s ...; running transfer stages one after another` | Most likely a security key waiting for a touch (BatchMode does not stop that wait), or a very slow host. The stages run one after another, where ssh can ask. Use an agent or `ControlMaster` to let them overlap. |
+| `stages: ssh may need interactive input (BatchMode probe failed); running transfer stages one after another` | SSH needs a password, passphrase, PIN, or host-key confirmation, so small and large files are copied one stage after the other. Load the key into an agent (or accept the host key once) to let them overlap. CatSync's own master does not count: data streams do not use it. |
+| `stages: ssh did not finish a BatchMode login within 15s ...; running transfer stages one after another` | Most likely a security key waiting for a touch (BatchMode does not stop that wait), or a very slow host. The stages run one after another, where ssh can ask. Use an agent or a `ControlMaster` of your own to let them overlap. |
 | `... task(s) were never transferred by any stage ...; run 'catsync resume'` | Some planned files were handed to a stage after it had run. The run failed instead of reporting completion; `catsync resume` transfers them. |
 | `parallel-rsync: the connection was closed before rsync logged in ...; starting the batch again` | The server dropped a login (for example sshd `MaxStartups`). The batch is retried up to twice; raise `MaxStartups` or lower `--jobs` if it keeps happening. |
 | `corrupt run state ... unknown field "transport"` | An older `catsync` in `PATH` is reading newer state. Check `command -v catsync` / `catsync version`; upgrade all clients sharing the state dir. |

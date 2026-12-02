@@ -99,14 +99,23 @@ start can ask for input:
 - The daemon transport never prompts (rsync goes through the local rsh agent,
   SFTP and metadata over the data connection).
 - On the SSH transport, CatSync first runs one `ssh -o BatchMode=yes host true`
-  probe, bounded at 15 s: BatchMode does not stop ssh from waiting, silently,
+  probe, bounded at 15 s. It logs in the way the data streams do: with
+  `--ssh-mux auto` it carries their `-o ControlMaster=no -o ControlPath=none`
+  opt-out, so the run's private master (see [SSH connections](#ssh-connections)),
+  which started in the foreground in `ensureRemote` before planning, cannot
+  make it pass while the streams would still need to authenticate; when
+  `ssh_config` has its own `ControlPath` (effective mode `off`), it uses that
+  master exactly like the streams. The deadline matters because BatchMode does not stop ssh from waiting, silently,
   for a security key that needs a touch, so a probe that has not finished by
   then counts as "may prompt" and the stages run one after another with a
   message that names the likely cause. If it succeeds, every ssh started while the stages overlap (rsync's
   `-e` transport, every SFTP session including a pool's first, the
   `mkdir`/manifest helpers, and the per-file `touch`/`test -ef`/`find`
   commands) carries `-o BatchMode=yes`, so a credential that
-  expires mid-run makes a connection fail instead of prompting. If the probe
+  expires mid-run makes a connection fail instead of prompting. The helpers
+  still run through the master; BatchMode is part of their argv, so it also
+  applies when `sshmux.Master.Run` retries one over a direct connection or
+  OpenSSH falls back to one by itself. If the probe
   fails, the stages run one after another exactly as before, and the
   [SFTP session lifecycle](#sftp-session-lifecycle) rules apply. A pool of
   an overlapping stage is in background mode from its first dial, so it has
@@ -129,10 +138,11 @@ start can ask for input:
   parallel-rsync ran.
 - The probe cannot see two weaker cases: a key added with `ssh-add -c`
   asks for confirmation through the agent's askpass for every login (then
-  once per overlapping login), and a probe that used an existing
-  ControlMaster connection proves nothing once `ControlPersist` expires
-  (later logins then fail under BatchMode, the fail-closed case, and go
-  through the retry above).
+  once per overlapping login), and a probe that used the user's own
+  ControlMaster connection (a `ControlPath` in `ssh_config`) proves nothing
+  once its `ControlPersist` expires (later logins then fail under BatchMode,
+  the fail-closed case, and go through the retry above). CatSync's private
+  master never serves the probe or a data stream.
 
 **Completion guard.** A run is completed only when every planned task ended
 completed, skipped, or unsupported. A task still pending or running after
@@ -170,11 +180,23 @@ servers drop connections when too many are still logging in (sshd's
 `MaxStartups`, 10 by default over all clients; the daemon's TCP handshake
 slots). While stages overlap, one run-wide limit covers every login the group
 starts: both pools' dials (`SFTPConfig.Handshake`), the `mkdir`/manifest and
-per-file helpers, and the rsync batches. It is 4 over ssh (what one pool
-dialed on its own before, leaving 6 of the default 10 for other clients) and,
-over the daemon transport, the bound one pool used before:
-`min(4, MaxPendingHandshake/2)` over TCP (leaving half the server's slots to
-control RPCs and exec channels), 4 over QUIC. rsync's own ssh login cannot be
+per-file helpers that log in, and the rsync batches. A helper served as a
+session on the run's live ssh master makes no login and takes no slot
+(`sshmux.Master.RunGated` gates only the direct attempts: no master, a master
+given up, or the direct retry after a mux failure); without a master every
+helper takes one. Two direct logins happen inside a mux attempt, where CatSync
+cannot gate them: OpenSSH's own fallback when the server refuses a mux session
+(`MaxSessions`), and when the master died and its socket refuses connections.
+Each gives the master up or lowers its cap, so a run has at most a few of
+these, at most two at a time, and they carry BatchMode too. The limit is 4
+over ssh (what one pool dialed on its own before, leaving 6 of the default 10
+for other clients) and, over the daemon transport, the bound one pool used
+before: `min(4, MaxPendingHandshake/2)` over TCP, 4 over QUIC. Over TCP every
+handshake the group starts goes through it (pool dials, exec channels, and
+the control RPCs of the helpers), and with RPC keep-alive most of those RPCs
+reuse the idle connection and make no handshake at all, so the group stays at
+or below half the server's handshake slots, leaving the rest for the
+heartbeat and other clients. rsync's own ssh login cannot be
 observed, so a batch counts as logging in from just before rsync starts
 until its first progress output (which needs the remote side to be running),
 its exit, or 3 s, whichever comes first. A batch whose connection closed
@@ -184,6 +206,12 @@ far", not an authentication failure) is started again up to twice, after
 retry is a first attempt with the same options. `connectionPeak` (the plan-time warning)
 and the daemon capacity check use the summed peak of the overlapping stages
 (the daemon check already summed both SFTP pools and the rsync exec channels).
+The daemon's `--max-conns` check also adds the control RPC connections,
+`daemon.RPCConnBudget`: one per RPC in flight plus the keep-alive one. One
+stage at a time has at most `--jobs` RPCs in flight; when stages may overlap,
+both native stages run per-file RPCs for up to `min(files, --jobs)` files each
+and parallel-rsync can add one, so the check counts that sum when it is
+larger (`rpcConcurrency`).
 
 **Interruption and resume.** Cancelling the run cancels every overlapping
 stage. Running tasks return to pending (native files keep their checkpoints,
@@ -502,7 +530,8 @@ refuses. It never closes an RPC connection with a request in progress, or
 an SFTP or exec connection. Before a direct-TCP transfer starts, the client
 checks that the planned SFTP and exec peak, plus `--jobs` + 1 control RPC
 connections (one per-file RPC per job, and one for sequential RPCs and the
-heartbeat), fits `--max-conns`. If it does not, the run fails with
+heartbeat; more when transfer stages overlap, see
+[Stage overlap](#stage-overlap)), fits `--max-conns`. If it does not, the run fails with
 `CONNECTION_LIMIT` before anything is written.
 
 The server can close an idle connection just as the client sends a request
@@ -568,7 +597,7 @@ With the SSH transport, CatSync starts two kinds of `ssh` process:
 
 | Kind | Examples | Multiplexing (`--ssh-mux auto`, Unix) |
 | --- | --- | --- |
-| Data streams | `ssh -s sftp` sessions, rsync `-e ssh` | Always opt out: `-o ControlMaster=no -o ControlPath=none` |
+| Data streams | `ssh -s sftp` sessions (including the pool's BatchMode probe), rsync `-e ssh`, and the overlap's no-prompt probe, which stands for them | Always opt out: `-o ControlMaster=no -o ControlPath=none` |
 | Short commands | manifest, `mkdir -p`, root check, `touch`, `test -ef`, identity, SHA-256 | Through the run's master: `-o ControlMaster=no -o ControlPath=<private socket>` |
 
 `startSSHMux` runs once from `ensureRemote`, before planning. It first runs
@@ -585,7 +614,8 @@ process group after authenticating, and the group cleanup in `process.Run`
 would race that step and could kill a ProxyCommand helper the master still
 needs.
 
-Every short command runs through `sshmux.Master.Run`:
+Every short command runs through `sshmux.Master.Run` (`RunGated` from the
+executor, which applies the overlap's login limit to direct attempts only):
 
 - A gate allows two mux clients at a time (`DefaultMaxClients`), so the
   master's connection stays within common sshd `MaxSessions` values.
@@ -608,6 +638,20 @@ Every short command runs through `sshmux.Master.Run`:
   master's hello. Any mux client counts as activity for OpenSSH, so this keeps
   the 60-second `ControlPersist` from expiring during long data stages, and a
   refused connection marks the master dead.
+
+While transfer stages overlap (see [Stage overlap](#stage-overlap)), every
+ssh argv also carries `-o BatchMode=yes`: data streams after the opt-out,
+short commands after the program. A short command keeps it when `Run`
+rewrites `ControlPath` to `none` for a direct retry, and OpenSSH's own direct
+fallback uses the same argv, so no fallback can prompt during the overlap.
+The master is never started then: it starts once, in the foreground, before
+planning.
+
+With the user's own master (`ssh -G` shows a `ControlPath`, effective mode
+`off`), CatSync adds no `ControlMaster`/`ControlPath` option anywhere; the
+pool's BatchMode probe and background dials, the overlap's no-prompt probe,
+and the BatchMode helpers then all go through the user's master as
+`ssh_config` says.
 
 Signals: `signalContext` handles SIGINT, SIGTERM, and SIGHUP (unless SIGHUP is
 ignored, as under `nohup`). The first cancels the run, so the deferred cleanup
