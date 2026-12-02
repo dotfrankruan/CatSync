@@ -410,11 +410,17 @@ func (r daemonRemote) SFTPConfig() multistream.SFTPConfig {
 // server takes a handshake slot (MaxPendingHandshake, advertised in its
 // limits) for it until the handshake completes; a connection that finds
 // every slot taken is closed at once, which the pool sees as a failed dial
-// that stops its ramp. The control RPCs (one TLS connection each: the HTTP
-// client keeps no idle connections) and exec channels take slots too, so a
-// pool uses at most half of them, and never more than
-// multistream.DefaultDialConcurrency. A server limit of 1 makes the pool
-// dial sequentially, exactly as before.
+// that stops its ramp. The run's other TCP dials compete for the same
+// slots: exec channels (one per rsync batch) and control RPC connections.
+// Control RPCs keep one idle keep-alive connection (see
+// daemon.RPCConnBudget), so sequential RPCs (manifest, mkdir, hash,
+// heartbeat) take no slot once it exists; only per-file RPCs (stat,
+// samefile, mtime) that find it busy dial another connection, a resumed TLS
+// handshake that holds a slot briefly, at most one per job at once. A pool
+// therefore uses at most half of the slots, leaving the other half for
+// those bursts, and never more than multistream.DefaultDialConcurrency.
+// With catsyncd's default of 64 slots that is 4. A server limit of 1 makes
+// the pool dial sequentially, exactly as before.
 //
 // QUIC SFTP streams are opened on the one run connection without a TLS
 // handshake, and the stream budget the pool is sized against already

@@ -139,9 +139,11 @@ one shared session pool (`multistream.SessionPool`) for the whole stage:
   the default `--streams 4` it brings one file's sessions up in one login
   round trip. On the daemon's TCP transport every session is a TLS handshake
   that holds one of the server's `MaxPendingHandshake` slots (a connection
-  that finds none free is closed at once), and control RPCs take slots too,
-  so the bound there is also at most half the advertised limit (1 for a
-  limit of 2 or 3). QUIC SFTP streams take no handshake slot and use the
+  that finds none free is closed at once). Exec channels and control RPC
+  connections take slots too: sequential RPCs reuse the one keep-alive
+  connection, but per-file RPCs that find it busy dial another (up to one
+  per job at once). The bound there is therefore at most half the advertised
+  limit (1 for a limit of 2 or 3). QUIC SFTP streams take no handshake slot and use the
   default. A dial is counted against the pool size from the moment it is
   reserved until its session is reaped, and a finished dial joins the pool in
   the same step that frees its slot, so live sessions, dials in flight, and
@@ -164,7 +166,10 @@ one shared session pool (`multistream.SessionPool`) for the whole stage:
   only the first session (one prompt for a password user). The daemon
   transport never prompts and always ramps in the background. The per-file
   `touch`/`test -ef`/`find` helpers are separate `ssh` processes without
-  BatchMode and are not covered by this rule.
+  BatchMode and are not covered by this rule. With `--ssh-mux auto` they run
+  through the run's master (see [SSH connections](#ssh-connections)) and make
+  no login; without a usable master each one logs in, and may prompt, on its
+  own.
 - **Failures.** The pool's first session failing fails the stage's tasks with
   the cause (checkpoints kept; an authentication cause still triggers
   `--on-auth-failure retry`). A later dial failing only stops the ramp: no
@@ -193,7 +198,10 @@ one shared session pool (`multistream.SessionPool`) for the whole stage:
 
 Setting `CATSYNC_BENCH_TIMING` to a path appends per-session dial start/ready
 and per-file first-write/first-chunk events (JSON lines, no paths or
-identities) next to the daemon bootstrap phases.
+identities) next to the daemon bootstrap phases and `data_dial` events. All of
+them go through `benchtiming.AppendLine`: an `O_APPEND` descriptor, one write
+call per line, and one process-wide mutex, so concurrent pools and the daemon
+client never split or interleave a line.
 
 ### rsync
 

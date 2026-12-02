@@ -175,8 +175,8 @@ a native stage, CatSync guarantees:
   alone answers the server capability check, so a stage that falls back to
   rsync costs one SFTP login.
 - Before the first file starts, a second session is opened with
-  `-o BatchMode=yes`. If it logs in (agent, unencrypted key, certificate,
-  `ControlMaster`), the other sessions are opened in the background with
+  `-o BatchMode=yes`. If it logs in (agent, unencrypted key, certificate, or
+  a `ControlMaster` of your own from `ssh_config`), the other sessions are opened in the background with
   BatchMode while files copy; ssh then fails instead of asking for a password,
   passphrase, or host-key confirmation. Up to 4 of these background logins
   run at the same time (below sshd's default `MaxStartups` of 10
@@ -195,10 +195,15 @@ a native stage, CatSync guarantees:
 Not covered by that guarantee:
 
 - Short per-file ssh commands: setting the exact mtime of an upload
-  (`touch`) and the file identity checks (`test -ef`, `find`) start their own
-  `ssh` for each file, concurrently across `--jobs`, without BatchMode. If a
-  login needs input, each of them can prompt, also while progress is drawn.
-  Use an agent or `ControlMaster` to avoid that.
+  (`touch`) and the file identity checks (`test -ef`, `find`) start one `ssh`
+  for each file, concurrently across `--jobs`, without BatchMode. With
+  `--ssh-mux auto` they run through CatSync's private master (see
+  [SSH connection sharing](#ssh-connection-sharing)), which authenticated
+  once before the transfer, so they make no login and cannot prompt. They
+  log in on their own, and can each prompt while progress is drawn, when
+  there is no master: `--ssh-mux off`, Windows, a master that failed to
+  start, or one that stopped or refused sessions during the run. Use an
+  agent to avoid that.
 - Security keys (FIDO). Under BatchMode OpenSSH still waits for a touch, and
   it never prints "Confirm user presence" for CatSync's sessions in any mode,
   because their stderr is not a terminal (with a display it shows
@@ -206,10 +211,12 @@ Not covered by that guarantee:
   that requires a PIN and is loaded from a file (not an agent) can still ask
   for the PIN on the terminal under BatchMode.
 
-With a key that needs a touch for every login, use `ControlMaster`, or run
-with `--jobs 1 --streams 1`: every native stage then holds exactly one SFTP
-session, so there is no BatchMode check and no background login (the
-per-file commands above still log in separately). `--streams 1` alone is not
+With a key that needs a touch for every login, use a `ControlMaster` of your
+own (a `ControlPath` in `ssh_config`; every data stream then shares its one
+connection), or run with `--jobs 1 --streams 1`: every native stage then
+holds exactly one SFTP session, so there is no BatchMode check and no
+background login (the per-file commands above use CatSync's master, or log
+in separately when there is none). `--streams 1` alone is not
 enough when `--jobs` is above 1, because small-file and download stages open
 one session per concurrent file.
 
@@ -476,7 +483,7 @@ bypasses SSH authentication.
 | `Permission denied` after a while | Expired credentials. Re-authenticate and resume, or use `--on-auth-failure retry`. |
 | `--jobs`/`--streams` seem ignored | `--streams` parallelizes one file; `--jobs` parallelizes files. Both cap at 64, and the native stage shares at most 64 SFTP sessions in total. Small files can finish before every session is up. |
 | `could not add SFTP session N ... continuing with fewer sessions` | A later session failed (server `MaxStartups`/`MaxSessions`, a BatchMode login was refused, or it timed out waiting, for example for a security-key touch). The transfer continues on the sessions it has. |
-| `ssh could not log in without input ...; opening the other N SFTP session(s) now` | The BatchMode check failed, so the remaining sessions are opened before any file starts; answer each prompt. Use an agent or `ControlMaster` to skip them. |
+| `ssh could not log in without input ...; opening the other N SFTP session(s) now` | The BatchMode check failed, so the remaining sessions are opened before any file starts; answer each prompt. Use an agent or a `ControlMaster` of your own to skip them. |
 | Large file planned for rsync | Native multistream handles new files only. Existing/unknown destinations use rsync. |
 | `rsync: unrecognized option '--acls'` on macOS | System rsync is openrsync. Install GNU rsync and put it first in `PATH`. |
 | `sync` refuses to delete | Reconciliation only starts after every transfer stage succeeds. |
