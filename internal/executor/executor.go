@@ -346,6 +346,12 @@ type Executor struct {
 	// slots still in use and its peak once every overlapping stage
 	// returned.
 	overlapDoneHook func(used, peak int)
+	// overlapLoginsHook, when set by tests, receives the run-wide login
+	// limit and the largest number of logins in progress at once when the
+	// overlapping stages have returned.
+	overlapLoginsHook func(limit, peak int)
+	// stagesHook, when set by tests, may wrap the overlap group's stages.
+	stagesHook func([]transferStage) []transferStage
 }
 
 func newExecutor(cfg Config) (*Executor, error) {
@@ -1473,6 +1479,11 @@ func isAuthFailure(err error) bool {
 // established keep transferring; only new connections need the renewed
 // credentials.
 func (e *Executor) runStageWithAuthRetry(ctx context.Context, name string, fn func(context.Context) error) error {
+	return withResumeHint(e.runStageAuthLoop(ctx, name, fn))
+}
+
+// runStageAuthLoop is runStageWithAuthRetry without the final resume hint.
+func (e *Executor) runStageAuthLoop(ctx context.Context, name string, fn func(context.Context) error) error {
 	err := fn(ctx)
 	for attempt := 1; err != nil && isAuthFailure(err) && e.cfg.AuthRetry > 0 && e.cfg.Prompt != nil && attempt <= authRetryLimit; attempt++ {
 		if ctx.Err() != nil {
@@ -1490,7 +1501,7 @@ func (e *Executor) runStageWithAuthRetry(ctx context.Context, name string, fn fu
 		e.logf("%s stage: retrying after re-authentication (attempt %d/%d)", name, attempt, authRetryLimit)
 		err = fn(ctx)
 	}
-	return withResumeHint(err)
+	return err
 }
 
 // revertAuthFailedTasks returns tasks failed by an authentication error to
@@ -1642,15 +1653,36 @@ func (e *Executor) interrupt() error {
 
 // finalize sets the terminal run status from the accumulated stage errors
 // and per-task outcomes and saves.
+//
+// Completion guard: a run is completed only when every planned task ended
+// as completed, skipped (nothing to do), or unsupported (reported, never
+// transferred). A task still pending or running after every stage means
+// that no stage took it (for example work handed to a stage after that
+// stage had run), so the run fails with that count instead, stays
+// resumable, and the next resume transfers the remaining files. Dry runs
+// never get here: they complete in syncWith with every task pending.
 func (e *Executor) finalize(errs []string) error {
 	e.runMu.Lock()
-	failed := 0
+	failed, unfinished := 0, 0
+	var unfinishedPaths []string
 	for _, t := range e.run.Tasks {
-		if t.Status == state.StatusFailed {
+		switch t.Status {
+		case state.StatusFailed:
 			failed++
+		case state.StatusPending, state.StatusRunning:
+			unfinished++
+			unfinishedPaths = append(unfinishedPaths, t.Path)
 		}
 	}
 	e.runMu.Unlock()
+	// With a recorded stage error the run fails anyway, and its unfinished
+	// tasks are normally that stage's (cancelled siblings, an interrupted batch).
+	if unfinished > 0 && len(errs) == 0 {
+		msg := fmt.Sprintf("%d task(s) were never transferred by any stage (%s); run 'catsync resume' to transfer them",
+			unfinished, strings.Join(quoteAll(unfinishedPaths, 5), ", "))
+		e.warnf("%s", msg)
+		errs = append(errs, msg)
+	}
 
 	if len(errs) == 0 && failed == 0 {
 		if e.run.Config.Mirror && !e.run.MirrorReconciled {

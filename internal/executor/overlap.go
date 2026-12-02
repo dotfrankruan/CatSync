@@ -2,10 +2,13 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/dotfrankruan/CatSync/internal/backend/multistream"
 	"github.com/dotfrankruan/CatSync/internal/discovery"
 	"github.com/dotfrankruan/CatSync/internal/process"
 	"github.com/dotfrankruan/CatSync/internal/state"
@@ -39,10 +42,26 @@ import (
 // pools, and the mkdir/manifest helper calls) also carries BatchMode, so a
 // credential that expires mid-run makes a connection fail instead of
 // prompting. If the probe fails, the stages run one after another exactly
-// as before, and ssh may prompt as before. Interactive re-authentication
+// as before, and ssh may prompt as before. The probe has a deadline
+// (noPromptProbeTimeout): BatchMode does not stop ssh from waiting for a
+// security-key touch, so a probe that has not finished in time also
+// selects the sequential order. Interactive re-authentication
 // (--on-auth-failure retry) never runs while stages overlap: a stage that
 // failed authentication is retried after all overlapping stages returned,
-// one stage at a time, behind a single prompt.
+// one stage at a time, behind a single prompt. A stage whose SFTP login
+// timed out under BatchMode (session 0 of a NoPrompt pool has the same
+// deadline as the pools' other BatchMode dials) is likewise run again on
+// its own afterwards. Any later stage of the group that received work
+// while those ran (native-small rerouting to parallel-rsync) then runs
+// again too, and finalize never completes a run with a task still pending
+// or running.
+//
+// Not detected by the probe: an agent key added with "ssh-add -c" asks for
+// a confirmation through the agent's askpass for every login (once for the
+// probe, then once per overlapping login), and a probe that rode an
+// existing ControlMaster connection proves nothing once ControlPersist
+// expires; later logins then fail under BatchMode, which is the fail-closed
+// behavior and goes through the retries above.
 //
 // Connection budget: while stages overlap, the rsync processes of
 // parallel-rsync and the SFTP sessions of both native pools share one
@@ -59,6 +78,22 @@ import (
 // batches leave and grow as they finish. Each stage keeps its own --jobs
 // limit. Short helper calls (mkdir, manifest, and the per-file touch and
 // identity checks) are not counted, as before; they carry BatchMode too.
+// When native-small may reroute files to parallel-rsync and parallel-rsync
+// has no planned work, one slot is still kept for it until native-small's
+// routing is decided, so rerouted files start at once instead of waiting
+// for native-large's pool to end.
+//
+// Login limit: the budget counts connections, not logins in progress, and
+// sshd drops new connections once too many are unauthenticated at once
+// (MaxStartups, 10 by default; the daemon's TCP handshake slots likewise).
+// So while stages overlap, one run-wide limit (overlapLoginLimit: 4 over
+// ssh, the daemon pool's own bound over the daemon transport) covers every
+// login the group starts: both pools' dials (SFTPConfig.Handshake), the
+// helper commands, and the rsync batches. An rsync batch's login cannot be
+// observed, so it counts from just before rsync starts until its first
+// progress output, its exit, or rsyncLoginHold. A batch whose connection
+// was dropped before the remote side answered is started again (see
+// runRsyncBatch).
 
 // overlapBudget is the run-wide connection budget while stages overlap.
 func overlapBudget(jobs, streams int) int {
@@ -143,6 +178,9 @@ func (b *connBudget) stats() (used, peak int) {
 // while they run; Executor.overlap is nil otherwise.
 type overlapRun struct {
 	budget *connBudget
+	// logins bounds the logins in progress across the whole group (see
+	// "Login limit" above).
+	logins *loginGate
 	// noPrompt: the ssh transport passed the BatchMode probe, so every ssh
 	// started while stages overlap carries BatchMode.
 	noPrompt bool
@@ -260,6 +298,12 @@ func (e *Executor) smallFileSlots(ctx context.Context, want int) (int, func(int)
 		ov.budget.release(have - want)
 		have = want
 	}
+	if have > 0 && have < want {
+		// A reservation smaller than the batches (for example the one slot
+		// kept for files native-small may reroute here): take what else is
+		// free now.
+		have += ov.budget.tryAcquire(want - have)
+	}
 	if have == 0 && want > 0 {
 		// No reservation (the tasks were rerouted here after planning):
 		// wait for one slot and take what else is free.
@@ -297,11 +341,24 @@ func (e *Executor) planOverlap(ctx context.Context) *overlapRun {
 			e.logf("stages: a budget of %d connection(s) cannot run %d stages at once; running them one after another", limit, withWork)
 			return nil
 		}
+	} else if e.mayRerouteSmall(sftpSmall) && limit-natives >= 1 {
+		// native-small may hand never-started files to parallel-rsync
+		// (server without hardlink@openssh.com). Keep one slot for them, so
+		// they start as soon as the routing is decided instead of waiting
+		// for native-large's pool to give a slot back (which it does only
+		// when it ends). The slot returns to the pools if nothing is
+		// rerouted.
+		reserve = 1
 	}
 	noPrompt := false
 	if e.effectiveTransport() == "ssh" {
-		if err := e.probeNoPrompt(ctx); err != nil {
-			if ctx.Err() == nil {
+		timedOut, err := e.probeNoPrompt(ctx)
+		if err != nil {
+			switch {
+			case ctx.Err() != nil:
+			case timedOut:
+				e.warnf("stages: ssh did not finish a BatchMode login within %v (most likely a security key waiting for a touch, which BatchMode does not stop; or a very slow host); running transfer stages one after another, where ssh may ask for input", noPromptProbeTimeout)
+			default:
 				e.logf("stages: ssh may need interactive input (BatchMode probe failed); running transfer stages one after another")
 			}
 			return nil
@@ -310,6 +367,7 @@ func (e *Executor) planOverlap(ctx context.Context) *overlapRun {
 	}
 	ov := &overlapRun{
 		budget:        newConnBudget(limit),
+		logins:        newLoginGate(e.overlapLoginLimit()),
 		noPrompt:      noPrompt,
 		smallRouted:   make(chan struct{}),
 		firstReserved: map[string]bool{},
@@ -327,17 +385,41 @@ func (e *Executor) planOverlap(ctx context.Context) *overlapRun {
 	return ov
 }
 
-// probeNoPrompt runs the BatchMode no-op probe. Its stderr is never shown:
-// a failure only selects the sequential order.
-func (e *Executor) probeNoPrompt(ctx context.Context) error {
+// noPromptProbeTimeout bounds the BatchMode probe. Under BatchMode OpenSSH
+// still waits, silently, for a FIDO security key that needs a touch, so
+// without a bound the run would hang before any transfer with nothing on
+// screen. 15 s is three times the pools' fixed BatchMode grace: enough for
+// a slow login over a high-latency link, while a BatchMode login that takes
+// longer is almost always waiting for something only the user can give. A
+// timed-out probe counts as "may prompt": the stages run one after another,
+// where ssh's own prompts reach the terminal.
+var noPromptProbeTimeout = 15 * time.Second
+
+// probeNoPrompt runs the BatchMode no-op probe within noPromptProbeTimeout
+// and reports whether it failed because the deadline passed. Its stderr is
+// never shown: a failure only selects the sequential order.
+func (e *Executor) probeNoPrompt(ctx context.Context) (timedOut bool, err error) {
 	argv, err := discovery.NoPromptProbeCommandProgPort(e.progs.ssh(), e.destTarget(), e.run.Config.IPv6, e.sshPort())
 	if err != nil {
-		return err
+		return false, err
 	}
+	pctx, cancel := context.WithTimeout(ctx, noPromptProbeTimeout)
+	defer cancel()
 	var stderr strings.Builder
-	return e.withConnection(func() error {
-		return process.Run(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: e.cfg.Env, Stderr: &stderr})
+	err = e.withConnection(func() error {
+		return process.Run(pctx, process.Spec{Name: argv[0], Args: argv[1:], Env: e.cfg.Env, Stderr: &stderr})
 	})
+	timedOut = err != nil && ctx.Err() == nil && errors.Is(pctx.Err(), context.DeadlineExceeded)
+	return timedOut, err
+}
+
+// mayRerouteSmall reports whether native-small may hand files to
+// parallel-rsync (routeSmallWithoutHardlink): it has work, the run is an
+// upload in auto mode, and rsync is available.
+func (e *Executor) mayRerouteSmall(sftpSmall int) bool {
+	return sftpSmall > 0 && e.run.Config.Backend == state.BackendAuto &&
+		e.run.Config.Direction.Effective() != state.DirectionRemoteToLocal &&
+		e.detectTools().Rsync
 }
 
 // newFileStages lists the overlap group in canonical order. native-small
@@ -356,6 +438,9 @@ func (e *Executor) newFileStages() []transferStage {
 // that returns because the context ended, like the historical loop.
 func (e *Executor) runNewFileStages(ctx context.Context) []stageResult {
 	stages := e.newFileStages()
+	if e.stagesHook != nil {
+		stages = e.stagesHook(stages)
+	}
 	ov := e.planOverlap(ctx)
 	if ov == nil {
 		var out []stageResult
@@ -421,8 +506,89 @@ func (e *Executor) runNewFileStages(ctx context.Context) []stageResult {
 	if e.overlapDoneHook != nil {
 		e.overlapDoneHook(ov.budget.stats())
 	}
-	e.retryAuthFailedStages(ctx, stages, results)
+	if e.overlapLoginsHook != nil {
+		_, peak := ov.logins.stats()
+		e.overlapLoginsHook(cap(ov.logins.slots), peak)
+	}
+	e.finishOverlapGroup(ctx, stages, results)
 	return results
+}
+
+// finishOverlapGroup runs, after every overlapping stage returned and one
+// at a time with the sequential (possibly prompting) connection behavior:
+//
+//  1. once more, every stage whose SFTP login timed out under BatchMode
+//     (most likely a security key waiting for a touch), so the hang
+//     degrades to the sequential order instead of failing the stage;
+//  2. the interactive re-authentication retries (retryAuthFailedStages);
+//  3. every later stage of the group that received work after it had
+//     returned (runLateWork).
+//
+// Then it adds the resume hint to what is left of an authentication
+// failure.
+func (e *Executor) finishOverlapGroup(ctx context.Context, stages []transferStage, results []stageResult) {
+	rerun := len(stages)
+	for i := range results {
+		if ctx.Err() != nil || !errors.Is(results[i].err, multistream.ErrDialTimeout) {
+			continue
+		}
+		e.warnf("%s stage: an SFTP login did not finish under BatchMode (%v); running the stage again on its own, where ssh may ask for input (for example a security-key touch)", results[i].name, results[i].err)
+		e.progressPhase(results[i].name)
+		e.hook(results[i].name, "retry")
+		results[i].err = stages[i].fn(ctx)
+		rerun = min(rerun, i)
+	}
+	rerun = min(rerun, e.retryAuthFailedStages(ctx, stages, results))
+	e.runLateWork(ctx, stages, results, rerun)
+	for i := range results {
+		results[i].err = withResumeHint(results[i].err)
+	}
+}
+
+// runLateWork runs, in canonical order, every stage after index from that
+// returned without error but has pending tasks again: a stage that ran
+// again after the group (a retried native-small that now finds no
+// hardlink@openssh.com) can hand never-started files to parallel-rsync
+// after parallel-rsync has finished. Passes repeat until no such stage has
+// pending tasks or a pass makes no progress. A stage that failed keeps its
+// error: the run fails and resume picks up its tasks, as in the sequential
+// order. The finalize completion guard backs this up.
+func (e *Executor) runLateWork(ctx context.Context, stages []transferStage, results []stageResult, from int) {
+	for pass := 0; pass < len(stages) && ctx.Err() == nil; pass++ {
+		progressed := false
+		for i := from + 1; i < len(stages) && ctx.Err() == nil; i++ {
+			if results[i].err != nil {
+				continue
+			}
+			before := e.countPending(stages[i].backend)
+			if before == 0 {
+				continue
+			}
+			e.logf("%s stage: %d file(s) were handed to it after it had run; running it again", stages[i].name, before)
+			e.progressPhase(stages[i].name)
+			e.hook(stages[i].name, "late")
+			results[i].err = e.runStageAuthLoop(ctx, stages[i].name, stages[i].fn)
+			if e.countPending(stages[i].backend) < before {
+				progressed = true
+			}
+		}
+		if !progressed {
+			return
+		}
+	}
+}
+
+// countPending counts the pending (not failed) tasks owned by backend b.
+func (e *Executor) countPending(b state.Backend) int {
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	n := 0
+	for i := range e.run.Tasks {
+		if t := &e.run.Tasks[i]; t.Backend == b && t.Status == state.StatusPending {
+			n++
+		}
+	}
+	return n
 }
 
 // retryAuthFailedStages is the overlap counterpart of runStageWithAuthRetry.
@@ -431,7 +597,11 @@ func (e *Executor) runNewFileStages(ctx context.Context) []stageResult {
 // every stage that failed authentication, and those stages are then retried
 // one at a time in canonical order with the historical (sequential, possibly
 // prompting) connection behavior.
-func (e *Executor) retryAuthFailedStages(ctx context.Context, stages []transferStage, results []stageResult) {
+//
+// It returns the index of the earliest stage it ran again (len(stages) if
+// none).
+func (e *Executor) retryAuthFailedStages(ctx context.Context, stages []transferStage, results []stageResult) int {
+	first := len(stages)
 	if e.cfg.AuthRetry > 0 && e.cfg.Prompt != nil {
 		for attempt := 1; attempt <= authRetryLimit && ctx.Err() == nil; attempt++ {
 			var failed []int
@@ -459,12 +629,11 @@ func (e *Executor) retryAuthFailedStages(ctx context.Context, stages []transferS
 				e.progressPhase(results[i].name)
 				e.hook(results[i].name, "retry")
 				results[i].err = stages[i].fn(ctx)
+				first = min(first, i)
 			}
 		}
 	}
-	for i := range results {
-		results[i].err = withResumeHint(results[i].err)
-	}
+	return first
 }
 
 // withResumeHint adds the resume advice to an authentication failure that
@@ -474,4 +643,129 @@ func withResumeHint(err error) error {
 		return fmt.Errorf("%w (re-authenticate, then run 'catsync resume' to continue)", err)
 	}
 	return err
+}
+
+// overlapSSHLogins is the run-wide bound on ssh logins in progress while
+// stages overlap. sshd's default "MaxStartups 10:30:100" starts dropping
+// new connections at random once 10 are unauthenticated at the same time,
+// counted over every client of the server. Four keeps a whole overlapping
+// run at what one pool dialed on its own before (DefaultDialConcurrency),
+// and leaves six of the ten for other users and other clients.
+const overlapSSHLogins = multistream.DefaultDialConcurrency
+
+// overlapLoginLimit is the run-wide login bound for this run's transport:
+// overlapSSHLogins over ssh; over the daemon transport, the bound one pool
+// used before (daemonDialConcurrency: min(4, MaxPendingHandshake/2) over
+// TCP, which leaves half of the server's handshake slots to the control
+// RPCs and exec channels; 4 over QUIC).
+func (e *Executor) overlapLoginLimit() int {
+	if r, ok := e.remote.(daemonRemote); ok && r.client != nil {
+		return daemonDialConcurrency(r.client.Limits(), e.daemonTransport())
+	}
+	return overlapSSHLogins
+}
+
+// loginGate is a counting semaphore of logins in progress, shared by both
+// native pools, the rsync batches, and the helper commands of overlapping
+// stages.
+type loginGate struct {
+	slots chan struct{}
+
+	mu             sync.Mutex
+	inFlight, peak int
+}
+
+func newLoginGate(n int) *loginGate {
+	return &loginGate{slots: make(chan struct{}, max(n, 1))}
+}
+
+// acquire waits for a login slot. The returned done frees it and is safe
+// to call more than once.
+func (g *loginGate) acquire(ctx context.Context) (func(), error) {
+	select {
+	case g.slots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	g.mu.Lock()
+	g.inFlight++
+	g.peak = max(g.peak, g.inFlight)
+	g.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			g.inFlight--
+			g.mu.Unlock()
+			<-g.slots
+		})
+	}, nil
+}
+
+// stats reports the logins in progress and the largest number ever at once.
+func (g *loginGate) stats() (inFlight, peak int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.inFlight, g.peak
+}
+
+// gateLogin runs fn, a short helper command (one login and one remote
+// command), under the run-wide login limit while stages overlap.
+func (e *Executor) gateLogin(ctx context.Context, fn func() error) error {
+	ov := e.overlap
+	if ov == nil || ov.logins == nil {
+		return fn()
+	}
+	done, err := ov.logins.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
+	return fn()
+}
+
+// rsyncLoginHold bounds how long an rsync batch counts as logging in. rsync
+// starts its own ssh (or, on the daemon transport, CatSync's rsh helper),
+// whose login CatSync cannot observe, so a batch holds a login slot from
+// just before rsync starts until its first progress output (which needs
+// the remote side to be running), its exit, or rsyncLoginHold, whichever
+// comes first. 3 s covers a login over a slow link; a longer one is
+// counted for 3 s only.
+var rsyncLoginHold = 3 * time.Second
+
+// rsyncLogin takes a login slot for one rsync batch while stages overlap
+// and returns the function that frees it (idempotent; a no-op when stages
+// do not overlap). The slot also frees itself after rsyncLoginHold.
+func (e *Executor) rsyncLogin(ctx context.Context) (func(), error) {
+	ov := e.overlap
+	if ov == nil || ov.logins == nil {
+		return func() {}, nil
+	}
+	done, err := ov.logins.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	timer := time.AfterFunc(rsyncLoginHold, done)
+	return func() {
+		timer.Stop()
+		done()
+	}, nil
+}
+
+// firstWriteWriter calls first once, on the first non-empty write, and
+// forwards every write to w (which may be nil).
+type firstWriteWriter struct {
+	w     interface{ Write([]byte) (int, error) }
+	once  sync.Once
+	first func()
+}
+
+func (f *firstWriteWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		f.once.Do(f.first)
+	}
+	if f.w == nil {
+		return len(p), nil
+	}
+	return f.w.Write(p)
 }

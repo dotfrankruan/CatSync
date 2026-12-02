@@ -77,7 +77,7 @@ func (e *Executor) nativeSmallStage(ctx context.Context) error {
 				dirs = append(dirs, d)
 			}
 			sort.Strings(dirs)
-			if err := e.remote.MkdirParents(ctx, dirs); err != nil {
+			if err := e.gateLogin(ctx, func() error { return e.remote.MkdirParents(ctx, dirs) }); err != nil {
 				for _, i := range idxs {
 					if ferr := e.failTask(&e.run.Tasks[i], fmt.Sprintf("create remote parent directories: %v", err)); ferr != nil {
 						return ferr

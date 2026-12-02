@@ -48,6 +48,11 @@ func (e *Executor) newStagePool(ctx context.Context, stage string, files, stream
 		// connection budget, and none may prompt.
 		cfg.Admit = ov.admitFor(stage)
 		cfg.NoPrompt = ov.noPrompt
+		// One login limit for the whole group: both pools, the rsync
+		// batches, and the helper commands.
+		if ov.logins != nil {
+			cfg.Handshake = ov.logins.acquire
+		}
 	}
 	sp.cfg = cfg
 	pool, err := multistream.NewSessionPool(ctx, cfg, nativePoolSessions(files, e.run.Config.Jobs, streams))
