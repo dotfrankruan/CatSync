@@ -18,7 +18,14 @@ func remoteFileIdentity(ctx context.Context, cfg SFTPConfig, remotePath string) 
 		return 0, time.Time{}, err
 	}
 	if cfg.RemoteIdentity != nil {
-		return cfg.RemoteIdentity(ctx, remotePath)
+		var size uint64
+		var mtime time.Time
+		err := cfg.gated(ctx, func() error {
+			var err error
+			size, mtime, err = cfg.RemoteIdentity(ctx, remotePath)
+			return err
+		})
+		return size, mtime, err
 	}
 	q := discovery.ShellQuote(remotePath)
 	script := "if [ -f " + q + " ] && [ ! -L " + q + " ]; then find " + q + " -maxdepth 0 -printf 'file\\0%s\\0%T@\\0'; else exit 44; fi"
@@ -28,7 +35,9 @@ func remoteFileIdentity(ctx context.Context, cfg SFTPConfig, remotePath string) 
 	}
 	var stdout, stderr strings.Builder
 	// The script only reads (test, find -printf).
-	if err := cfg.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stdout: &stdout, Stderr: &stderr}); err != nil {
+	if err := cfg.gated(ctx, func() error {
+		return cfg.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stdout: &stdout, Stderr: &stderr})
+	}); err != nil {
 		detail := strings.TrimSpace(stderr.String())
 		if detail != "" {
 			return 0, time.Time{}, fmt.Errorf("multistream: stat remote source: %w (%s)", err, detail)

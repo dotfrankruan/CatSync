@@ -80,7 +80,7 @@ func sshCommandArgv(cfg SFTPConfig, remoteCmd []string) ([]string, error) {
 // fraction, which is correct for pre-epoch times too.
 func setRemoteMtime(ctx context.Context, cfg SFTPConfig, p string, mtime time.Time) error {
 	if cfg.SetMtime != nil {
-		return cfg.SetMtime(ctx, p, mtime)
+		return cfg.gated(ctx, func() error { return cfg.SetMtime(ctx, p, mtime) })
 	}
 	// A signed decimal epoch timestamp: "-0.5" is half a second before the
 	// epoch (time.Unix(-1, 500000000)), never "-1.5".
@@ -89,7 +89,9 @@ func setRemoteMtime(ctx context.Context, cfg SFTPConfig, p string, mtime time.Ti
 	if err != nil {
 		return err
 	}
-	return cfg.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stderr: cfg.Stderr})
+	return cfg.gated(ctx, func() error {
+		return cfg.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stderr: cfg.Stderr})
+	})
 }
 
 // runAux runs one controlled command through cfg.RunAux, else process.Run.
@@ -105,14 +107,22 @@ func (cfg SFTPConfig) runAux(ctx context.Context, spec process.Spec) error {
 // reports whether a and b are the same filesystem object (same inode).
 func remoteSameFile(ctx context.Context, cfg SFTPConfig, a, b string) (bool, error) {
 	if cfg.SameFile != nil {
-		return cfg.SameFile(ctx, a, b)
+		var same bool
+		err := cfg.gated(ctx, func() error {
+			var err error
+			same, err = cfg.SameFile(ctx, a, b)
+			return err
+		})
+		return same, err
 	}
 	argv, err := sshCommandArgv(cfg, []string{"test", discovery.ShellQuote(a), "-ef", discovery.ShellQuote(b)})
 	if err != nil {
 		return false, err
 	}
 	// test -ef is read-only.
-	err = cfg.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stderr: cfg.Stderr})
+	err = cfg.gated(ctx, func() error {
+		return cfg.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stderr: cfg.Stderr})
+	})
 	if err == nil {
 		return true, nil
 	}

@@ -92,8 +92,10 @@ type SFTPConfig struct {
 	// connections may be drawing output: every session, including the
 	// first, is dialed with BatchMode and ramps up in the background, and
 	// the per-file ssh commands (touch, test -ef, the find identity check)
-	// carry BatchMode too. It has no effect on the Dial transport, which
-	// never prompts.
+	// carry BatchMode too, and so do WithClients sessions, whose ssh stderr
+	// is then kept off the terminal. A session 0 that has not logged in
+	// within the BatchMode deadline is aborted with ErrDialTimeout. It has
+	// no effect on the Dial transport, which never prompts.
 	NoPrompt bool
 	// Admit, when set, is called by a SessionPool before every dial
 	// (session 0, the BatchMode probe, eager and concurrent background ramp
@@ -103,6 +105,34 @@ type SFTPConfig struct {
 	// once. The returned release is called exactly once: after a failed or
 	// aborted dial has been reaped, or after the session has been torn down.
 	Admit func(ctx context.Context) (release func(), err error)
+	// Handshake, when set, bounds the logins in progress across every user
+	// of a caller-wide limiter (for example several pools and other ssh
+	// processes of one run). It is called before each login starts and must
+	// block until the login may begin, or fail when ctx ends; done is
+	// called exactly once, when the login has finished (the session is
+	// ready, or the dial failed or was aborted). A SessionPool calls it
+	// after Admit for every dial; the per-file helper commands (touch,
+	// test -ef, the find identity check, and their Dial-transport
+	// replacements SetMtime, SameFile, RemoteIdentity) and WithClients
+	// hold it for their whole, short, run. It may be called from several
+	// goroutines at once.
+	Handshake func(ctx context.Context) (done func(), err error)
+}
+
+// gated runs fn as one login under SFTPConfig.Handshake: fn starts once
+// the limiter admits it, and the login counts as finished when fn returns.
+func (c SFTPConfig) gated(ctx context.Context, fn func() error) error {
+	if c.Handshake == nil {
+		return fn()
+	}
+	done, err := c.Handshake(ctx)
+	if err != nil {
+		return fmt.Errorf("multistream: waiting to log in: %w", err)
+	}
+	if done != nil {
+		defer done()
+	}
+	return fn()
 }
 
 // DefaultDialConcurrency is the default bound on background dials one
@@ -485,13 +515,23 @@ func (c SFTPConfig) WithClients(ctx context.Context, streams int, fn func([]*sft
 	if err != nil {
 		return err
 	}
+	if c.NoPrompt {
+		// Same rule as a NoPrompt pool: fail instead of prompting, and keep
+		// ssh's stderr off the terminal (a failure carries it).
+		argv = batchModeArgv(argv)
+	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("multistream: sftp sessions cancelled before starting: %w", err)
 	}
 
 	var sessions []*sftpSession
 	for i := 0; i < streams; i++ {
-		s, err := c.startSession(ctx, argv)
+		var s *sftpSession
+		err := c.gated(ctx, func() error {
+			var err error
+			s, err = c.startSessionQuiet(ctx, argv, c.NoPrompt)
+			return err
+		})
 		if err != nil {
 			var teardownErr error
 			for _, prev := range sessions {

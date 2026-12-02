@@ -639,7 +639,16 @@ func (p *SessionPool) runDial(slot *dialSlot, k dialKind) (*poolSession, error) 
 		slot.cancel()
 		return nil, err
 	}
+	// The caller-wide handshake limit: like admission, waiting for it is
+	// neither timed by the BatchMode deadline nor reported as dialing.
+	handshakeDone, err := p.waitHandshake(slot)
+	if err != nil {
+		release()
+		slot.cancel()
+		return nil, err
+	}
 	s, err := p.runAdmitted(slot, k)
+	handshakeDone()
 	if err != nil {
 		// The failed dial's process has been reaped (startSessionQuiet
 		// waits for it, and a timed-out session is closed): its slot is
@@ -697,6 +706,24 @@ func (p *SessionPool) admit(slot *dialSlot, k dialKind) (func(), error) {
 	return nil, err
 }
 
+// waitHandshake waits for SFTPConfig.Handshake, when set, on behalf of one
+// admitted dial and returns the function that ends the handshake (a no-op
+// without the hook). A wait can only end early because Close or
+// cancellation aborted the dial, which is not a dial failure.
+func (p *SessionPool) waitHandshake(slot *dialSlot) (func(), error) {
+	if p.cfg.Handshake == nil {
+		return func() {}, nil
+	}
+	done, err := p.cfg.Handshake(slot.ctx)
+	if err != nil {
+		return nil, fmt.Errorf("multistream: sftp session %d: %w: %w", slot.idx, ErrSessionPoolClosed, err)
+	}
+	if done == nil {
+		done = func() {}
+	}
+	return done, nil
+}
+
 // runAdmitted dials the session of an admitted slot.
 func (p *SessionPool) runAdmitted(slot *dialSlot, k dialKind) (*poolSession, error) {
 	ev := k.event(slot.idx, p.argv != nil)
@@ -715,7 +742,7 @@ func (p *SessionPool) runAdmitted(slot *dialSlot, k dialKind) (*poolSession, err
 		if err == nil {
 			_ = s.close()
 		}
-		err = fmt.Errorf("%w after %v: ssh did not finish a BatchMode login (a security key may be waiting for a touch)", errDialTimeout, deadline.d)
+		err = fmt.Errorf("%w after %v: ssh did not finish a BatchMode login (a security key may be waiting for a touch)", ErrDialTimeout, deadline.d)
 	}
 
 	p.mu.Lock()
@@ -785,13 +812,22 @@ func (p *SessionPool) addLocked(s *poolSession) bool {
 	return true
 }
 
-// errDialTimeout marks a BatchMode dial aborted by its deadline.
-var errDialTimeout = errors.New("multistream: sftp session dial timed out")
+// ErrDialTimeout marks a BatchMode dial aborted by its deadline. Callers
+// can test for it with errors.Is: under BatchMode the usual cause is a
+// security key waiting for a touch.
+var ErrDialTimeout = errors.New("multistream: sftp session dial timed out")
 
 // nonInteractiveDialGrace is the fixed part of the BatchMode dial deadline
 // (see SessionPool); the variable part is twice the first session's dial
 // time, so a slow link or server gets proportionally more time.
 var nonInteractiveDialGrace = 5 * time.Second
+
+// firstBatchDialGrace is the BatchMode deadline of a dial that has no
+// earlier dial of its pool to scale from: session 0 of a NoPrompt pool. It
+// is three times nonInteractiveDialGrace, the same allowance the caller's
+// own BatchMode probe gets, so a slow first login is not mistaken for a
+// touch wait.
+var firstBatchDialGrace = 15 * time.Second
 
 // dialDeadline aborts one BatchMode dial that takes too long.
 type dialDeadline struct {
@@ -802,17 +838,25 @@ type dialDeadline struct {
 	fired bool
 }
 
-// armBatchDeadline starts the deadline of a BatchMode probe or ramp dial
-// over ssh; other dials (the first session, eager dials that may prompt,
-// the daemon transport) get none. On expiry it calls cancel, which aborts
-// and reaps the dial.
+// armBatchDeadline starts the deadline of a BatchMode dial over ssh: the
+// probe, a ramp dial, and every dial of a NoPrompt pool (including its
+// session 0 and fresh attempts, which nothing else bounds: under BatchMode
+// a security key waits for a touch without printing anything). Dials that
+// may prompt (the first session of other pools, the eager ramp) and the
+// daemon transport get none. On expiry it calls cancel, which aborts and
+// reaps the dial.
 func (p *SessionPool) armBatchDeadline(batch, ramp, probe bool, cancel context.CancelFunc) *dialDeadline {
 	dl := &dialDeadline{}
-	if !batch || p.argv == nil || (!ramp && !probe) {
+	if !batch || p.argv == nil || (!ramp && !probe && !p.cfg.NoPrompt) {
 		return dl
 	}
 	p.mu.Lock()
-	dl.d = nonInteractiveDialGrace + 2*p.firstDial
+	if p.firstDial == 0 {
+		// Nothing to scale from yet (session 0 of a NoPrompt pool).
+		dl.d = firstBatchDialGrace
+	} else {
+		dl.d = nonInteractiveDialGrace + 2*p.firstDial
+	}
 	p.mu.Unlock()
 	dl.timer = time.AfterFunc(dl.d, func() {
 		dl.mu.Lock()

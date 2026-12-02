@@ -376,7 +376,7 @@ func TestAdmitSlotReturnedOnFailedDials(t *testing.T) {
 			return !p.dialing
 		})
 		for _, ev := range events.find(EventDialFailed) {
-			if !errors.Is(ev.Err, errDialTimeout) {
+			if !errors.Is(ev.Err, ErrDialTimeout) {
 				t.Errorf("failure %+v, want a dial timeout", ev)
 			}
 		}
