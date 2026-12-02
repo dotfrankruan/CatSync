@@ -348,6 +348,11 @@ func (e *Executor) runNewFileStages(ctx context.Context) []stageResult {
 			case state.BackendSFTP:
 				defer e.smallRoutingSettled()
 			}
+			if err := ctx.Err(); err != nil {
+				// Cancelled while waiting: never start the stage.
+				results[i].err = err
+				return
+			}
 			e.hook(st.name, "start")
 			// No interactive retry while stages overlap; see
 			// retryAuthFailedStages.
