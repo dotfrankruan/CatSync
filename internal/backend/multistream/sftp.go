@@ -22,7 +22,9 @@ import (
 // SFTPConfig describes one system-SSH SFTP session: ssh is executed with
 // an argument array (never a shell), using the user's own ssh
 // configuration, credentials, agent, known_hosts, ProxyJump, and hardware
-// keys. CatSync never parses or overrides any of those.
+// keys. CatSync never parses or overrides any of those; the only exception
+// is connection multiplexing, which the caller controls through
+// StreamSSHOptions and AuxSSHOptions.
 type SFTPConfig struct {
 	// Program is the ssh executable; empty means "ssh" (PATH lookup). It
 	// may be an absolute path containing spaces — it is passed to exec
@@ -36,6 +38,16 @@ type SFTPConfig struct {
 	IPv6 bool
 	// Port selects an explicit SSH server port. Zero uses ssh_config.
 	Port int
+	// StreamSSHOptions are extra ssh options for every SFTP data session,
+	// placed after -p and before -T. The executor sets the connection-
+	// multiplexing opt-out (-o ControlMaster=no -o ControlPath=none) so
+	// parallel sessions never share one TCP connection. Nil adds nothing.
+	StreamSSHOptions []string
+	// AuxSSHOptions are extra ssh options for the short controlled
+	// commands (touch, test -ef, source identity), placed after -p and
+	// before -T. The executor sets them to route those commands through the
+	// run's multiplexing master. Nil adds nothing.
+	AuxSSHOptions []string
 	// Env lists environment additions for the ssh process (see
 	// process.Spec.Env); values are never printed or logged.
 	Env []string
@@ -60,9 +72,9 @@ type SFTPConfig struct {
 	RemoteIdentity func(ctx context.Context, remotePath string) (size uint64, mtime time.Time, err error)
 }
 
-// Command builds the ssh argv: ssh [-6] -T -s [user@]host sftp. The remote
-// path is never part of it: the SFTP subsystem is what the server speaks,
-// not a shell command.
+// Command builds the ssh argv: ssh [-6] [-p N] [StreamSSHOptions] -T -s
+// [user@]host sftp. The remote path is never part of it: the SFTP subsystem
+// is what the server speaks, not a shell command.
 func (c SFTPConfig) Command() ([]string, error) {
 	prog := c.Program
 	if prog == "" {
@@ -88,6 +100,7 @@ func (c SFTPConfig) Command() ([]string, error) {
 	if c.Port != 0 {
 		argv = append(argv, "-p", strconv.Itoa(c.Port))
 	}
+	argv = append(argv, c.StreamSSHOptions...)
 	return append(argv, "-T", "-s", who, "sftp"), nil
 }
 

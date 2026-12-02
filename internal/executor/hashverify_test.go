@@ -3,8 +3,11 @@ package executor
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/dotfrankruan/CatSync/internal/target"
 )
 
 func TestParseHashRecords(t *testing.T) {
@@ -35,5 +38,26 @@ func TestHashCommandQuotesPathsAndReturnsOnlyRecords(t *testing.T) {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("command lacks %q: %s", want, cmd)
 		}
+	}
+}
+
+// TestRemoteCommandArgvMuxOptions: the hash commands carry the run's
+// multiplexing options after -6/-p and before -T.
+func TestRemoteCommandArgvMuxOptions(t *testing.T) {
+	remote := target.Destination{User: "u", Host: "h", Path: "/d"}
+	argv, err := remoteCommandArgv("", remote, true, 2222, "true", "-o", "ControlMaster=no", "-o", "ControlPath=/tmp/catsync-1/m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"ssh", "-6", "-p", "2222", "-o", "ControlMaster=no", "-o", "ControlPath=/tmp/catsync-1/m", "-T", "u@h", "true"}
+	if !reflect.DeepEqual(argv, want) {
+		t.Errorf("argv = %v, want %v", argv, want)
+	}
+	argv, err = remoteCommandArgv("", remote, false, 0, "true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"ssh", "-T", "u@h", "true"}; !reflect.DeepEqual(argv, want) {
+		t.Errorf("argv without options = %v, want %v", argv, want)
 	}
 }

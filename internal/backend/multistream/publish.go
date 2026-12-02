@@ -30,9 +30,9 @@ var (
 )
 
 // sshCommandArgv builds the argv for a controlled remote command:
-// ssh [-6] -T [user@]host cmd...  — exec'd without a local shell; remote
-// paths in remoteCmd must already be shell-quoted, everything else must be
-// constants we formatted.
+// ssh [-6] [-p N] [AuxSSHOptions] -T [user@]host cmd...  — exec'd without a
+// local shell; remote paths in remoteCmd must already be shell-quoted,
+// everything else must be constants we formatted.
 func sshCommandArgv(cfg SFTPConfig, remoteCmd []string) ([]string, error) {
 	prog := cfg.Program
 	if prog == "" {
@@ -60,6 +60,7 @@ func sshCommandArgv(cfg SFTPConfig, remoteCmd []string) ([]string, error) {
 	if cfg.Port != 0 {
 		argv = append(argv, "-p", strconv.Itoa(cfg.Port))
 	}
+	argv = append(argv, cfg.AuxSSHOptions...)
 	argv = append(argv, "-T", who)
 	return append(argv, remoteCmd...), nil
 }

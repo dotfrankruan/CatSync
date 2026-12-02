@@ -359,9 +359,11 @@ func ManifestCommandProg(prog string, dest target.Destination, ipv6 bool) ([]str
 }
 
 // ManifestCommandProgPort is ManifestCommandProg with an optional explicit
-// SSH port. Port zero leaves port selection to ssh_config.
-func ManifestCommandProgPort(prog string, dest target.Destination, ipv6 bool, port int) ([]string, error) {
-	argv, err := sshArgv(prog, dest, ipv6, port)
+// SSH port. Port zero leaves port selection to ssh_config. opts are extra
+// ssh options inserted after -p and before the host (connection
+// multiplexing); they are CatSync constants, never operand data.
+func ManifestCommandProgPort(prog string, dest target.Destination, ipv6 bool, port int, opts ...string) ([]string, error) {
+	argv, err := sshArgv(prog, dest, ipv6, port, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -380,9 +382,10 @@ func SourceManifestCommandProg(prog string, source target.Destination, ipv6 bool
 }
 
 // SourceManifestCommandProgPort is SourceManifestCommandProg with an optional
-// explicit SSH port. Port zero leaves port selection to ssh_config.
-func SourceManifestCommandProgPort(prog string, source target.Destination, ipv6 bool, port int) ([]string, error) {
-	argv, err := sshArgv(prog, source, ipv6, port)
+// explicit SSH port. Port zero leaves port selection to ssh_config. opts are
+// extra ssh options placed before the host, as in ManifestCommandProgPort.
+func SourceManifestCommandProgPort(prog string, source target.Destination, ipv6 bool, port int, opts ...string) ([]string, error) {
+	argv, err := sshArgv(prog, source, ipv6, port, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -408,12 +411,13 @@ func MkdirCommandProg(prog string, dest target.Destination, ipv6 bool, dirs []st
 }
 
 // MkdirCommandProgPort is MkdirCommandProg with an optional explicit SSH
-// port. Port zero leaves port selection to ssh_config.
-func MkdirCommandProgPort(prog string, dest target.Destination, ipv6 bool, port int, dirs []string) ([]string, error) {
+// port. Port zero leaves port selection to ssh_config. opts are extra ssh
+// options placed before the host, as in ManifestCommandProgPort.
+func MkdirCommandProgPort(prog string, dest target.Destination, ipv6 bool, port int, dirs []string, opts ...string) ([]string, error) {
 	if len(dirs) == 0 {
 		return nil, errors.New("discovery: mkdir command needs at least one directory")
 	}
-	argv, err := sshArgv(prog, dest, ipv6, port)
+	argv, err := sshArgv(prog, dest, ipv6, port, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -436,11 +440,11 @@ func MkdirCommandProgPort(prog string, dest target.Destination, ipv6 bool, port 
 // directory (including a symlink) is rejected; a missing path is created
 // with mkdir -p. It is used for directory-source destination roots before the
 // first transfer write so rsync never has to guess the target type.
-func EnsureDirCommandProgPort(prog string, dest target.Destination, ipv6 bool, port int, dir string) ([]string, error) {
+func EnsureDirCommandProgPort(prog string, dest target.Destination, ipv6 bool, port int, dir string, opts ...string) ([]string, error) {
 	if !strings.HasPrefix(dir, "/") || strings.ContainsRune(dir, 0) {
 		return nil, fmt.Errorf("discovery: ensure-dir path %q is not a clean absolute path", dir)
 	}
-	argv, err := sshArgv(prog, dest, ipv6, port)
+	argv, err := sshArgv(prog, dest, ipv6, port, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -453,8 +457,10 @@ func EnsureDirCommandProgPort(prog string, dest target.Destination, ipv6 bool, p
 }
 
 // sshArgv builds the leading tokens of an ssh invocation: program,
-// optional -6, and the [user@]host target.
-func sshArgv(prog string, dest target.Destination, ipv6 bool, port int) ([]string, error) {
+// optional -6, optional -p PORT, the extra ssh options (connection
+// multiplexing; CatSync constants, never operand data), and the [user@]host
+// target.
+func sshArgv(prog string, dest target.Destination, ipv6 bool, port int, opts []string) ([]string, error) {
 	if prog == "" {
 		return nil, errors.New("discovery: ssh program is empty")
 	}
@@ -487,6 +493,12 @@ func sshArgv(prog string, dest target.Destination, ipv6 bool, port int) ([]strin
 	if port != 0 {
 		argv = append(argv, "-p", strconv.Itoa(port))
 	}
+	for _, o := range opts {
+		if o == "" || strings.ContainsRune(o, 0) {
+			return nil, errors.New("discovery: ssh option is empty or contains a NUL byte")
+		}
+	}
+	argv = append(argv, opts...)
 	return append(argv, who), nil
 }
 
