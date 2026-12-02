@@ -176,6 +176,9 @@ func RunHelper() int {
 	if os.Getenv(EnvRole) == RoleGrandchild {
 		return runGrandchild()
 	}
+	if code, ok := runPlatformRole(os.Getenv(EnvRole)); ok {
+		return code
+	}
 	tool := filepath.Base(os.Args[0])
 	// When invoked as ssh for the SFTP subsystem or a controlled metadata
 	// command, emulate a real remote end on the local filesystem instead of

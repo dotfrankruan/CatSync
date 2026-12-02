@@ -30,3 +30,6 @@ func sshEmulation(args []string) (int, bool) { return 0, false }
 
 // SFTPServerAvailable always reports false on non-Unix platforms.
 func SFTPServerAvailable() bool { return false }
+
+// runPlatformRole handles no extra roles on non-Unix platforms.
+func runPlatformRole(role string) (int, bool) { return 0, false }

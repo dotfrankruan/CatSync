@@ -73,6 +73,11 @@ const EnvSSHHashTool = "MOCKEXEC_SSH_HASH_TOOL"
 // mkdir -p). Everything else returns handled=false so the script behavior
 // applies. The remote filesystem is the local filesystem.
 func sshEmulation(args []string) (int, bool) {
+	// Connection-multiplexing control (master start, -O exit) is answered
+	// in every mode: it never reaches a remote command.
+	if code, handled := sshMuxEmulation(args); handled {
+		return code, true
+	}
 	// Default script-mode tests emulate a minimal remote with no hash
 	// utility. This exact capability probe is safe to answer without the
 	// broader native-filesystem emulation and exercises auto's size-only
@@ -88,7 +93,8 @@ func sshEmulation(args []string) (int, bool) {
 	if os.Getenv(EnvSSHNative) == "" {
 		return 0, false
 	}
-	// Skip the leading options CatSync emits, including -p's operand, then
+	// Skip the leading options CatSync emits, including the operands of -p
+	// and -o (connection-multiplexing options), then
 	// the [user@]host token;
 	// the rest is the remote command, each element shell-quoted by the
 	// caller.
@@ -97,7 +103,7 @@ func sshEmulation(args []string) (int, bool) {
 		switch args[i] {
 		case "-6", "-T", "-s":
 			i++
-		case "-p":
+		case "-p", "-o":
 			if i+1 >= len(args) {
 				return 0, false
 			}
