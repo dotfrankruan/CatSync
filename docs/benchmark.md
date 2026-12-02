@@ -111,7 +111,10 @@ catsync copy --transport <mode> --jobs 4 --streams 4 \
 - Each condition: **3 repeats**; tables show medians and failure counts.
 - Success requires exit 0 and the client’s `--verify sha256` gate.
 - Timing phases are opt-in (`CATSYNC_BENCH_TIMING`): bootstrap, authenticated
-  data control, handoff, SSH close, client close.
+  data control, handoff, SSH close, client close. Newer builds also write one
+  `data_dial` event per data connection with `transport`, `channel`,
+  `duration_us`, and `resumed` (TLS session resumption). The runs below came
+  from builds without these events.
 - Local child CPU is measured with `getrusage`. Remote CPU/RSS were not sampled.
 - NIC counters come from a supplemental 16 MiB probe; they include bootstrap
   and observation SSH traffic.

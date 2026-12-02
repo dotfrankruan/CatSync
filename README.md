@@ -157,7 +157,7 @@ SSH bootstrap
 - **Conservative by default.** `copy` never deletes destination entries. `sync` is explicit and performs deletion only in its final mirror pass.
 - **Crash-aware state.** Run state is written atomically; checkpoints are validated before resume; advisory destination locks are released by the kernel after a crash.
 - **Verification is a gate.** The default `auto` policy checks size first, then SHA-256 when the remote side has a hashing tool. Strict `--verify sha256` fails instead of falling back.
-- **No long-lived secrets.** Daemon identities exist only in memory for one run. There is no persistent certificate, token, or session key.
+- **No long-lived secrets.** Daemon identities, TLS session tickets, and their keys exist only in memory for one run. There is no persistent certificate, token, or session key, and a ticket from one run never resumes against another.
 
 ## 🔄 Resume an interrupted transfer
 
