@@ -489,6 +489,14 @@ downloads a remote file just to hash it locally.
 Ctrl-C, a dropped connection, or a failed stage leaves a resumable run.
 Already durable bytes stay on disk; the next identical command resumes it.
 
+Ctrl-C during planning (while the source or destination is scanned, before
+any transfer starts) records no run: the command exits with status 1 and
+reports `planning interrupted; no run was recorded`, and the next identical
+command plans from scratch. An interrupted scan is never mistaken for
+unavailable destination metadata, so it never selects the all-rsync
+conservative plan. A scan that really fails (for example, no GNU `find` on
+the remote host) still plans conservatively, as before.
+
 - **Automatic:** rerun the same `copy`/`sync` command.
 - **Explicit:** `catsync resume [RUN_ID]`.
 - **Start over:** `--fresh`.
