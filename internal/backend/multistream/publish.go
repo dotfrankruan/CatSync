@@ -30,9 +30,12 @@ var (
 )
 
 // sshCommandArgv builds the argv for a controlled remote command:
-// ssh [-6] [-p N] [AuxSSHOptions] -T [user@]host cmd...  — exec'd without a
-// local shell; remote paths in remoteCmd must already be shell-quoted,
-// everything else must be constants we formatted.
+// ssh [-6] [-p N] [AuxSSHOptions] [-o BatchMode=yes] -T [user@]host cmd...
+// (BatchMode with SFTPConfig.NoPrompt) — exec'd without a local shell;
+// remote paths in remoteCmd must already be shell-quoted, everything else
+// must be constants we formatted. BatchMode follows the multiplexing
+// options, so the direct retry RunAux derives from this argv (ControlPath
+// set to none) keeps it.
 func sshCommandArgv(cfg SFTPConfig, remoteCmd []string) ([]string, error) {
 	prog := cfg.Program
 	if prog == "" {
@@ -61,6 +64,12 @@ func sshCommandArgv(cfg SFTPConfig, remoteCmd []string) ([]string, error) {
 		argv = append(argv, "-p", strconv.Itoa(cfg.Port))
 	}
 	argv = append(argv, cfg.AuxSSHOptions...)
+	if cfg.NoPrompt {
+		// Same rule as the pool's sessions: while other connections may be
+		// drawing output, these per-file commands must fail, not prompt,
+		// also when they fall back from the master to a direct login.
+		argv = append(argv, "-o", "BatchMode=yes")
+	}
 	argv = append(argv, "-T", who)
 	return append(argv, remoteCmd...), nil
 }
@@ -71,7 +80,7 @@ func sshCommandArgv(cfg SFTPConfig, remoteCmd []string) ([]string, error) {
 // fraction, which is correct for pre-epoch times too.
 func setRemoteMtime(ctx context.Context, cfg SFTPConfig, p string, mtime time.Time) error {
 	if cfg.SetMtime != nil {
-		return cfg.SetMtime(ctx, p, mtime)
+		return cfg.gated(ctx, func() error { return cfg.SetMtime(ctx, p, mtime) })
 	}
 	// A signed decimal epoch timestamp: "-0.5" is half a second before the
 	// epoch (time.Unix(-1, 500000000)), never "-1.5".
@@ -83,20 +92,28 @@ func setRemoteMtime(ctx context.Context, cfg SFTPConfig, p string, mtime time.Ti
 	return cfg.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stderr: cfg.Stderr})
 }
 
-// runAux runs one controlled command through cfg.RunAux, else process.Run.
-// touch -m -d @T sets an absolute time, so running it twice is harmless.
+// runAux runs one controlled command through cfg.RunAux, which applies the
+// login limit to direct logins itself, else process.Run as one login under
+// Handshake. touch -m -d @T sets an absolute time, so running it twice is
+// harmless.
 func (cfg SFTPConfig) runAux(ctx context.Context, spec process.Spec) error {
 	if cfg.RunAux != nil {
 		return cfg.RunAux(ctx, spec)
 	}
-	return process.Run(ctx, spec)
+	return cfg.gated(ctx, func() error { return process.Run(ctx, spec) })
 }
 
 // remoteSameFile runs `test a -ef b` over a controlled ssh command and
 // reports whether a and b are the same filesystem object (same inode).
 func remoteSameFile(ctx context.Context, cfg SFTPConfig, a, b string) (bool, error) {
 	if cfg.SameFile != nil {
-		return cfg.SameFile(ctx, a, b)
+		var same bool
+		err := cfg.gated(ctx, func() error {
+			var err error
+			same, err = cfg.SameFile(ctx, a, b)
+			return err
+		})
+		return same, err
 	}
 	argv, err := sshCommandArgv(cfg, []string{"test", discovery.ShellQuote(a), "-ef", discovery.ShellQuote(b)})
 	if err != nil {

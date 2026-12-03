@@ -12,8 +12,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/pkg/sftp"
-
 	"github.com/dotfrankruan/CatSync/internal/backend"
 	"github.com/dotfrankruan/CatSync/internal/backend/multistream"
 	"github.com/dotfrankruan/CatSync/internal/state"
@@ -89,7 +87,7 @@ func (e *Executor) nativeLargeStage(ctx context.Context) error {
 			dirs = append(dirs, d)
 		}
 		sort.Strings(dirs)
-		if err := e.remote.MkdirParents(ctx, dirs); err != nil {
+		if err := e.gateRemoteOp(ctx, func() error { return e.remote.MkdirParents(ctx, dirs) }); err != nil {
 			for _, i := range idxs {
 				if ferr := e.failTask(&e.run.Tasks[i], fmt.Sprintf("create remote parent directories: %v", err)); ferr != nil {
 					return ferr
@@ -295,6 +293,9 @@ func (e *Executor) nativeLargeDownloadTask(ctx context.Context, t *state.Task, c
 		}
 		result, err = multistream.ResumeDownload(ctx, remoteSource, t.Path, checkpoint, localFinal, opts)
 		if errors.Is(err, multistream.ErrLocalTempMissing) && len(ck.Completed) == 0 {
+			if dErr := e.discardStaleTemp(ctx, sp.pool, localFinal, ck.TempPath); dErr != nil {
+				return e.failTask(t, fmt.Sprintf("restart after missing local temp: remove stale temp: %v", dErr))
+			}
 			if rmErr := os.Remove(checkpoint); rmErr != nil {
 				return e.failTask(t, fmt.Sprintf("restart after missing local temp: remove checkpoint: %v", rmErr))
 			}
@@ -311,10 +312,7 @@ func (e *Executor) nativeLargeDownloadTask(ctx context.Context, t *state.Task, c
 	}
 	completed = 1
 	if e.stageVerifyNone() {
-		if err := e.completeTask(t); err != nil {
-			return err
-		}
-		e.removeLocalTemp(result.TempPath)
+		return e.completeNativeTask(ctx, sp, t, result.TempPath)
 	}
 	return nil
 }
@@ -496,16 +494,22 @@ func (e *Executor) nativeLargeTask(ctx context.Context, t *state.Task, ckptDir s
 			return e.failTask(t, fmt.Sprintf("native checkpoint is bound to source %q, not %q; refusing to resume", ck.Source, t.Path))
 		}
 		result, err = multistream.Resume(ctx, sourceAbs, t.Path, checkpoint, remoteFinal, opts)
-		if errors.Is(err, multistream.ErrRemoteTempMissing) {
-			// The recorded transfer never created its temp (it failed
-			// before the first remote write). Nothing was transferred, so
-			// a fresh start with the same checkpoint file is safe.
-			if ck, lerr := multistream.LoadCheckpoint(checkpoint); lerr == nil && len(ck.Completed) == 0 {
-				if rmErr := os.Remove(checkpoint); rmErr != nil {
-					return e.failTask(t, fmt.Sprintf("restart after missing temp: remove checkpoint: %v", rmErr))
+		if restartable(err, ck) {
+			// No chunk was ever recorded and the temp is missing or does
+			// not match the plan (for example an interrupt while it was
+			// being created). Nothing was transferred, so a fresh start
+			// with the same checkpoint file is safe once the stale temp the
+			// checkpoint names is gone.
+			if dErr := e.discardStaleTemp(ctx, sp.pool, remoteFinal, ck.TempPath); dErr != nil {
+				if ctx.Err() != nil {
+					return dErr
 				}
-				result, err = multistream.Transfer(ctx, sourceAbs, t.Path, remoteFinal, opts)
+				return e.failTask(t, fmt.Sprintf("restart after unusable temp: remove stale temp: %v", dErr))
 			}
+			if rmErr := os.Remove(checkpoint); rmErr != nil {
+				return e.failTask(t, fmt.Sprintf("restart after missing temp: remove checkpoint: %v", rmErr))
+			}
+			result, err = multistream.Transfer(ctx, sourceAbs, t.Path, remoteFinal, opts)
 		}
 	} else {
 		result, err = multistream.Transfer(ctx, sourceAbs, t.Path, remoteFinal, opts)
@@ -526,58 +530,12 @@ func (e *Executor) nativeLargeTask(ctx context.Context, t *state.Task, ckptDir s
 	completed = 1
 	if e.stageVerifyNone() {
 		// Ordering: publish+verify (done inside Transfer/Resume) → persist
-		// completed → retire the local checkpoint → remove the remote temp.
-		if err := e.completeTask(t); err != nil {
-			return err
-		}
-		e.removeRemoteTempWith(ctx, sp, result.TempPath)
-		return nil
+		// completed → remove the remote temp → retire the local checkpoint.
+		return e.completeNativeTask(ctx, sp, t, result.TempPath)
 	}
 	// verify-size mode: the task stays running until the verification stage
 	// completes it; the checkpoint is retired and the temp removed there.
 	return nil
-}
-
-// removeRemoteTemp deletes the published transfer's temporary object. It is
-// best-effort cleanup: a failure never rolls back a published final and is
-// logged for a later cleanup pass.
-func (e *Executor) removeRemoteTemp(ctx context.Context, tempPath string) {
-	if tempPath == "" {
-		return
-	}
-	if e.remote == nil {
-		if _, err := e.ensureRemote(ctx); err != nil {
-			e.warnf("native-large: remove remote temp %s: %v (the published file is unaffected; clean up manually or rerun)", tempPath, err)
-			return
-		}
-	}
-	cfg := e.remote.SFTPConfig()
-	err := cfg.WithClient(ctx, func(c *sftp.Client) error {
-		return c.Remove(tempPath)
-	})
-	if err != nil {
-		e.warnf("native-large: remove remote temp %s: %v (the published file is unaffected; clean up manually or rerun)", tempPath, err)
-	}
-}
-
-// removeLocalTemp retires the extra hardlink left after a native download
-// has been durably recorded complete. Failure is cleanup-only: the final
-// path is already published and remains valid.
-func (e *Executor) removeLocalTemp(tempPath string) {
-	if tempPath == "" {
-		return
-	}
-	if err := os.Remove(tempPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		e.warnf("native-large: remove local temp %s: %v (the published file is unaffected; clean up manually or rerun)", tempPath, err)
-	}
-}
-
-func (e *Executor) removeNativeTemp(ctx context.Context, tempPath string) {
-	if e.run.Config.Direction.Effective() == state.DirectionRemoteToLocal {
-		e.removeLocalTemp(tempPath)
-		return
-	}
-	e.removeRemoteTemp(ctx, tempPath)
 }
 
 // nativeTempPath reads a completed native task's temp path from its

@@ -172,7 +172,8 @@ one explicitly with `catsync resume <RUN_ID>`.
 1. 🔍 **Discover** the source tree and collect destination metadata.
 2. 🗺️ **Plan** one backend per path and make the plan immutable for the run.
 3. ⚡ **Transfer** small files in parallel batches and large files with native
-   multistream SFTP.
+   multistream SFTP, at the same time within one connection budget when no
+   connection can prompt.
 4. ✅ **Verify** size and SHA-256 as requested, then publish safely.
 5. 🪞 **Mirror** only for `sync`, after all optimized stages succeed.
 

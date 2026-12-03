@@ -1,11 +1,13 @@
 // Package executor drives the durable CatSync run lifecycle: it validates
 // the configuration, locks the destination, discovers the source, collects
 // the remote manifest in one batched SSH call, plans disjoint backend sets,
-// persists the run before any transfer, executes the native parallel-rsync
-// small-file stage, the native multistream large-file stage (persisted
-// compatibility backend name "mscp"), and the rsync stage sequentially (so no destination
-// path ever has concurrent writers), verifies, and only then marks tasks
-// completed.
+// persists the run before any transfer, executes the new-file stages (native
+// SFTP small files, native parallel-rsync small-file batches, and the native
+// multistream large-file stage, persisted compatibility backend name
+// "mscp") — at the same time when no connection can prompt, within one
+// connection budget — then the conservative rsync stage, verifies, and only
+// then marks tasks completed. Every path has exactly one owning stage, so no
+// destination path ever has concurrent writers.
 //
 // Resume loads a persisted run, recovers interrupted state, reacquires the
 // destination lock, revalidates source metadata, and continues pending and
@@ -327,6 +329,29 @@ type Executor struct {
 	mux      *sshmux.Master
 	muxTried bool
 	muxMode  string
+
+	// overlap is the shared state of the new-file stages while they run at
+	// the same time (see overlap.go); nil whenever stages run one by one.
+	// It is set before the stage goroutines start and cleared after they
+	// all returned.
+	overlap *overlapRun
+	// forceSequential disables stage overlap (tests compare both orders).
+	forceSequential bool
+	// stageHook, when set by tests, observes stage boundaries.
+	stageHook func(stage, event string)
+	// sessionEventHook, when set by tests, observes every SFTP pool event
+	// of the native stages.
+	sessionEventHook func(stage string, ev multistream.SessionEvent)
+	// overlapDoneHook, when set by tests, receives the connection budget's
+	// slots still in use and its peak once every overlapping stage
+	// returned.
+	overlapDoneHook func(used, peak int)
+	// overlapLoginsHook, when set by tests, receives the run-wide login
+	// limit and the largest number of logins in progress at once when the
+	// overlapping stages have returned.
+	overlapLoginsHook func(limit, peak int)
+	// stagesHook, when set by tests, may wrap the overlap group's stages.
+	stagesHook func([]transferStage) []transferStage
 }
 
 func newExecutor(cfg Config) (*Executor, error) {
@@ -348,8 +373,12 @@ func newExecutor(cfg Config) (*Executor, error) {
 	if e.stderr == nil {
 		e.stderr = io.Discard
 	}
-	// Child stderr can arrive concurrently from several ssh sessions.
+	// Child stderr can arrive concurrently from several ssh sessions, and
+	// overlapping stages log and run rsync concurrently.
 	e.stderr = &lockedWriter{w: e.stderr}
+	if e.stdout != io.Discard {
+		e.stdout = &lockedWriter{w: e.stdout}
+	}
 	return e, nil
 }
 
@@ -670,6 +699,7 @@ func (e *Executor) collectRemoteSource(ctx context.Context, source target.Destin
 	if err != nil {
 		return "", "", nil, err
 	}
+	argv = e.noPromptArgv(argv)
 	var stdout, stderr strings.Builder
 	runErr := e.withConnection(func() error {
 		return e.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: e.cfg.Env, Stdout: &stdout, Stderr: &stderr})
@@ -737,6 +767,7 @@ func (e *Executor) mkdirRemoteParents(ctx context.Context, dest target.Destinati
 	if err != nil {
 		return err
 	}
+	argv = e.noPromptArgv(argv)
 	var stderr strings.Builder
 	if err := e.withConnection(func() error {
 		return e.runAux(ctx, process.Spec{
@@ -837,12 +868,12 @@ func Plan(ctx context.Context, cfg Config) (*PlanOutcome, error) {
 // multistream.MaxSFTPStreams, so the warning names that cap. Both numbers
 // count long-lived connections (SFTP sessions, rsync transports); the short
 // per-file ssh commands (mtime, identity checks) come on top.
-func (e *Executor) warnConnectionPeak(large, small, conservative int) {
+func (e *Executor) warnConnectionPeak(large, sftpSmall, small, conservative int) {
 	jobs := max(e.cfg.Jobs, 1)
 	streams := max(e.cfg.Streams, 1)
 	largeAtOnce := min(large, jobs)
 	requested := largeAtOnce * streams
-	peak := connectionPeak(large, small, conservative, e.cfg.Jobs, e.cfg.Streams)
+	peak := connectionPeak(large, sftpSmall, small, conservative, e.cfg.Jobs, e.cfg.Streams)
 	switch {
 	case requested > nativePoolSessions(large, jobs, streams):
 		e.warnf("plan asks for %d concurrent SSH connections (%d large file(s) × %d stream(s) per job); the native stage shares at most %d SFTP sessions across those files (short per-file ssh commands not counted); continuing as requested",
@@ -854,18 +885,20 @@ func (e *Executor) warnConnectionPeak(large, small, conservative int) {
 }
 
 // connectionPeak computes the worst-case concurrent SSH connections of one
-// run from its parallel work. The stages run sequentially, so the peak is the
-// largest of the native stage (its shared session pool, nativePoolSessions:
-// concurrent large files × streams per file, capped at
-// multistream.MaxSFTPStreams), the small-file stage (one ssh per concurrent
-// rsync batch), and the conservative rsync stage.
-func connectionPeak(large, small, conservative, jobs, streams int) int {
+// run from its parallel work. The new-file stages may overlap (see
+// overlap.go): their peak is the sum of the native-large pool
+// (nativePoolSessions: concurrent large files × streams per file, capped at
+// multistream.MaxSFTPStreams), the native-small pool (one session per
+// concurrent file), and the small-file stage (one ssh per concurrent rsync
+// batch), held to the overlap budget min(jobs × streams, MaxSSHConnections).
+// That budget is never below what one of those stages needs alone, so the
+// sequential order (used when ssh may prompt) peaks no higher. The
+// conservative rsync stage runs after them on its own.
+func connectionPeak(large, sftpSmall, small, conservative, jobs, streams int) int {
 	jobs = max(jobs, 1)
 	streams = max(streams, 1)
-	peak := nativePoolSessions(large, jobs, streams)
-	if p := min(small, jobs); p > peak {
-		peak = p
-	}
+	group := nativePoolSessions(large, jobs, streams) + nativePoolSessions(sftpSmall, jobs, 1) + min(small, jobs)
+	peak := min(group, overlapBudget(jobs, streams))
 	if p := min(conservative, jobs); p > peak {
 		peak = p
 	}
@@ -873,7 +906,7 @@ func connectionPeak(large, small, conservative, jobs, streams int) int {
 }
 
 // plannedPeak counts the parallel work of a fresh plan.
-func (e *Executor) plannedPeak(out *PlanOutcome) (large, small, conservative int) {
+func (e *Executor) plannedPeak(out *PlanOutcome) (large, sftpSmall, small, conservative int) {
 	for _, d := range out.Result.Decisions {
 		if d.Status != planner.StatusPending {
 			continue
@@ -881,19 +914,21 @@ func (e *Executor) plannedPeak(out *PlanOutcome) (large, small, conservative int
 		switch d.Backend {
 		case state.BackendMSCP:
 			large++
+		case state.BackendSFTP:
+			sftpSmall++
 		case state.BackendFPSync:
 			small++
 		case state.BackendRsync:
 			conservative++
 		}
 	}
-	return large, small, conservative
+	return large, sftpSmall, small, conservative
 }
 
 // warnRunConnectionPeak is the resume-time counterpart of warnConnectionPeak,
 // using the tasks that will run again.
 func (e *Executor) warnRunConnectionPeak(run *state.Run) {
-	large, small, conservative := 0, 0, 0
+	large, sftpSmall, small, conservative := 0, 0, 0, 0
 	for _, t := range run.Tasks {
 		switch t.Status {
 		case state.StatusPending, state.StatusFailed, state.StatusRunning:
@@ -903,13 +938,15 @@ func (e *Executor) warnRunConnectionPeak(run *state.Run) {
 		switch t.Backend {
 		case state.BackendMSCP:
 			large++
+		case state.BackendSFTP:
+			sftpSmall++
 		case state.BackendFPSync:
 			small++
 		case state.BackendRsync:
 			conservative++
 		}
 	}
-	e.warnConnectionPeak(large, small, conservative)
+	e.warnConnectionPeak(large, sftpSmall, small, conservative)
 }
 
 // planPhase performs discovery, manifest collection, and planning.
@@ -1413,9 +1450,6 @@ func (e *Executor) latestResumable() (*state.Run, error) {
 	return best, nil
 }
 
-// execute runs the transfer stages sequentially, then verification, then
-// finalization. Stages are sequential so a destination path never has
-// concurrent writers.
 // authRetryLimit bounds interactive re-authentication attempts per stage, so a
 // persistent misconfiguration cannot loop forever.
 const authRetryLimit = 5
@@ -1445,6 +1479,11 @@ func isAuthFailure(err error) bool {
 // established keep transferring; only new connections need the renewed
 // credentials.
 func (e *Executor) runStageWithAuthRetry(ctx context.Context, name string, fn func(context.Context) error) error {
+	return withResumeHint(e.runStageAuthLoop(ctx, name, fn))
+}
+
+// runStageAuthLoop is runStageWithAuthRetry without the final resume hint.
+func (e *Executor) runStageAuthLoop(ctx context.Context, name string, fn func(context.Context) error) error {
 	err := fn(ctx)
 	for attempt := 1; err != nil && isAuthFailure(err) && e.cfg.AuthRetry > 0 && e.cfg.Prompt != nil && attempt <= authRetryLimit; attempt++ {
 		if ctx.Err() != nil {
@@ -1461,9 +1500,6 @@ func (e *Executor) runStageWithAuthRetry(ctx context.Context, name string, fn fu
 		e.revertAuthFailedTasks()
 		e.logf("%s stage: retrying after re-authentication (attempt %d/%d)", name, attempt, authRetryLimit)
 		err = fn(ctx)
-	}
-	if err != nil && isAuthFailure(err) {
-		return fmt.Errorf("%w (re-authenticate, then run 'catsync resume' to continue)", err)
 	}
 	return err
 }
@@ -1489,6 +1525,14 @@ func (e *Executor) revertAuthFailedTasks() {
 	}
 }
 
+// execute runs the transfer stages, then mirror reconciliation (sync only),
+// then verification, then finalization. The planner gives every path one
+// owner, so no destination path ever has two writers. The new-file stages
+// (native-small, parallel-rsync, native-large) run at the same time when
+// the prompt-safety rule and the connection budget allow it (see
+// overlap.go) and one after another otherwise; the conservative rsync
+// stage, mirror reconciliation, and verification always run after all of
+// them, in that order.
 func (e *Executor) execute(ctx context.Context) (retErr error) {
 	if e.effectiveTransport() == "daemon" {
 		if err := e.ensureDaemonAgent(ctx); err != nil {
@@ -1505,65 +1549,79 @@ func (e *Executor) execute(ctx context.Context) (retErr error) {
 	}()
 	var errs []string
 	var cause error
-	stages := []struct {
-		name string
-		fn   func(context.Context) error
-	}{
-		{"parallel-rsync", e.smallFileStage},
-		{"native-small", e.nativeSmallStage},
-		{"native-large", e.nativeLargeStage},
-		{"rsync", e.rsyncStage},
-	}
-	for _, st := range stages {
-		e.progressPhase(st.name)
-		if err := e.runStageWithAuthRetry(ctx, st.name, st.fn); err != nil {
-			if ctx.Err() != nil {
-				ctxErr := fmt.Errorf("executor: %s stage: %w", st.name, ctx.Err())
-				if ierr := e.interrupt(); ierr != nil {
-					return fmt.Errorf("%w; %v", ctxErr, ierr)
-				}
-				return ctxErr
-			}
-			if cause == nil {
-				cause = err
-			}
-			errs = append(errs, fmt.Sprintf("%s stage: %v", st.name, err))
-			e.warnf("%s", errs[len(errs)-1])
+	record := func(label string, err error) {
+		if cause == nil {
+			cause = err
 		}
+		errs = append(errs, fmt.Sprintf("%s: %v", label, err))
+		e.warnf("%s", errs[len(errs)-1])
+	}
+	interrupted := func(label string) error {
+		ctxErr := fmt.Errorf("executor: %s: %w", label, ctx.Err())
+		if ierr := e.interrupt(); ierr != nil {
+			return fmt.Errorf("%w; %v", ctxErr, ierr)
+		}
+		return ctxErr
+	}
+	// A failed stage is recorded and the others still run; only the end of
+	// the context stops the run.
+	results := e.runNewFileStages(ctx)
+	if ctx.Err() != nil {
+		// Name the stage the cancellation stopped, like the historical
+		// sequential loop did.
+		name := ""
+		for _, r := range results {
+			if r.err != nil && (name == "" || errors.Is(r.err, ctx.Err())) {
+				name = r.name
+				if errors.Is(r.err, ctx.Err()) {
+					break
+				}
+			}
+		}
+		if name != "" {
+			return interrupted(name + " stage")
+		}
+	}
+	for _, r := range results {
+		if r.err != nil {
+			record(r.name+" stage", r.err)
+		}
+	}
+	// The conservative stage runs last among the transfer stages: it owns
+	// the files native-large reroutes and sets implied directory attributes.
+	e.progressPhase("rsync")
+	e.hook("rsync", "start")
+	err := e.runStageWithAuthRetry(ctx, "rsync", e.rsyncStage)
+	e.hook("rsync", "end")
+	if err != nil {
+		if ctx.Err() != nil {
+			return interrupted("rsync stage")
+		}
+		record("rsync stage", err)
 	}
 	// Deletion is a commit-like final reconciliation: never run it after a
 	// failed transfer stage. Copy runs do not enter this stage at all.
 	if len(errs) == 0 && e.run.Config.Mirror {
 		e.progressPhase("mirror-reconcile")
-		if err := e.runStageWithAuthRetry(ctx, "mirror-reconcile", e.mirrorStage); err != nil {
+		e.hook("mirror-reconcile", "start")
+		err := e.runStageWithAuthRetry(ctx, "mirror-reconcile", e.mirrorStage)
+		e.hook("mirror-reconcile", "end")
+		if err != nil {
 			if ctx.Err() != nil {
-				ctxErr := fmt.Errorf("executor: mirror stage: %w", ctx.Err())
-				if ierr := e.interrupt(); ierr != nil {
-					return fmt.Errorf("%w; %v", ctxErr, ierr)
-				}
-				return ctxErr
+				return interrupted("mirror stage")
 			}
-			if cause == nil {
-				cause = err
-			}
-			errs = append(errs, fmt.Sprintf("mirror stage: %v", err))
-			e.warnf("%s", errs[len(errs)-1])
+			record("mirror stage", err)
 		}
 	}
 	e.progressPhase("verification")
-	if err := e.runStageWithAuthRetry(ctx, "verification", e.verifyStage); err != nil {
+	e.hook("verification", "start")
+	err = e.runStageWithAuthRetry(ctx, "verification", e.verifyStage)
+	e.hook("verification", "end")
+	if err != nil {
 		if ctx.Err() != nil {
-			ctxErr := fmt.Errorf("executor: verification: %w", ctx.Err())
-			if ierr := e.interrupt(); ierr != nil {
-				return fmt.Errorf("%w; %v", ctxErr, ierr)
-			}
-			return ctxErr
+			return interrupted("verification")
 		}
-		if cause == nil {
-			cause = err
-		}
-		errs = append(errs, fmt.Sprintf("verification: %v", err))
-		e.warnf("%s", errs[len(errs)-1])
+		record("verification", err)
 	}
 	if ferr := e.finalize(errs); ferr != nil {
 		if cause != nil {
@@ -1595,15 +1653,36 @@ func (e *Executor) interrupt() error {
 
 // finalize sets the terminal run status from the accumulated stage errors
 // and per-task outcomes and saves.
+//
+// Completion guard: a run is completed only when every planned task ended
+// as completed, skipped (nothing to do), or unsupported (reported, never
+// transferred). A task still pending or running after every stage means
+// that no stage took it (for example work handed to a stage after that
+// stage had run), so the run fails with that count instead, stays
+// resumable, and the next resume transfers the remaining files. Dry runs
+// never get here: they complete in syncWith with every task pending.
 func (e *Executor) finalize(errs []string) error {
 	e.runMu.Lock()
-	failed := 0
+	failed, unfinished := 0, 0
+	var unfinishedPaths []string
 	for _, t := range e.run.Tasks {
-		if t.Status == state.StatusFailed {
+		switch t.Status {
+		case state.StatusFailed:
 			failed++
+		case state.StatusPending, state.StatusRunning:
+			unfinished++
+			unfinishedPaths = append(unfinishedPaths, t.Path)
 		}
 	}
 	e.runMu.Unlock()
+	// With a recorded stage error the run fails anyway, and its unfinished
+	// tasks are normally that stage's (cancelled siblings, an interrupted batch).
+	if unfinished > 0 && len(errs) == 0 {
+		msg := fmt.Sprintf("%d task(s) were never transferred by any stage (%s); run 'catsync resume' to transfer them",
+			unfinished, strings.Join(quoteAll(unfinishedPaths, 5), ", "))
+		e.warnf("%s", msg)
+		errs = append(errs, msg)
+	}
 
 	if len(errs) == 0 && failed == 0 {
 		if e.run.Config.Mirror && !e.run.MirrorReconciled {
@@ -1847,13 +1926,15 @@ func (e *Executor) reconcileAlreadyPresent(ctx context.Context) {
 			e.runMu.Unlock()
 			return
 		}
-		// The published file is live and completion is durable: retire the
-		// remaining resume artifacts, best effort.
+		// The published file is live and completion is durable: remove the
+		// temp, then retire the checkpoint that names it (kept when the
+		// temp could not be removed, so the next resume retries).
 		if t.Backend == state.BackendMSCP || t.Backend == state.BackendSFTP {
-			if err := e.retireCheckpoint(t); err != nil {
-				e.warnf("resume reconciliation: retire checkpoint for %s: %v", t.Path, err)
+			if tempPath == "" || e.removePublishedTemp(ctx, nil, t, tempPath, false) {
+				if err := e.retireCheckpoint(t); err != nil {
+					e.warnf("resume reconciliation: retire checkpoint for %s: %v", t.Path, err)
+				}
 			}
-			e.removeNativeTemp(ctx, tempPath)
 		}
 		reconciled++
 	}
@@ -1888,39 +1969,56 @@ func (e *Executor) retireCompletedCheckpoints(ctx context.Context) error {
 	if len(refs) == 0 {
 		return nil
 	}
-	// Persist all cleared references first, then remove the files. For
-	// native large-file tasks the remote temp is also removed after the
-	// references are durable — the final is already published, so this is
-	// pure cleanup.
-	var tempPaths []string
-	e.runMu.Lock()
-	paths := make([]string, len(refs))
-	for i, t := range refs {
-		paths[i] = t.Checkpoint
+	// Remove each native task's temp first (its path is recorded only in
+	// the checkpoint; the final is already published, so this is pure
+	// cleanup), then persist the cleared references of the tasks that have
+	// nothing left to remove, then delete those checkpoint files. A task
+	// whose temp could not be removed keeps its reference, so a later
+	// resume retries; an interruption stops the pass and leaves every
+	// reference it has not cleared intact.
+	var done []*state.Task
+	var interrupted error
+	for _, t := range refs {
 		if t.Backend == state.BackendMSCP || t.Backend == state.BackendSFTP {
-			tempPaths = append(tempPaths, e.nativeTempPath(t))
+			if tp := e.nativeTempPath(t); tp != "" {
+				if err := ctx.Err(); err != nil {
+					interrupted = err
+					break
+				}
+				if !e.removePublishedTemp(ctx, nil, t, tp, false) {
+					continue
+				}
+			}
 		}
-		t.Checkpoint = ""
+		done = append(done, t)
 	}
-	e.runMu.Unlock()
-	if err := e.saveRun(); err != nil {
+	if len(done) > 0 {
 		e.runMu.Lock()
-		for i, t := range refs {
-			t.Checkpoint = paths[i]
+		paths := make([]string, len(done))
+		for i, t := range done {
+			paths[i] = t.Checkpoint
+			t.Checkpoint = ""
 		}
 		e.runMu.Unlock()
-		return fmt.Errorf("executor: clear completed checkpoint references: %w", err)
-	}
-	for _, cp := range paths {
-		if err := os.Remove(cp); err != nil && !errors.Is(err, os.ErrNotExist) {
-			e.warnf("remove leftover checkpoint %s: %v", cp, err)
+		if err := e.saveRun(); err != nil {
+			e.runMu.Lock()
+			for i, t := range done {
+				t.Checkpoint = paths[i]
+			}
+			e.runMu.Unlock()
+			return fmt.Errorf("executor: clear completed checkpoint references: %w", err)
+		}
+		for _, cp := range paths {
+			if err := os.Remove(cp); err != nil && !errors.Is(err, os.ErrNotExist) {
+				e.warnf("remove leftover checkpoint %s: %v", cp, err)
+			}
 		}
 	}
-	for _, tp := range tempPaths {
-		e.removeNativeTemp(ctx, tp)
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("executor: completed-checkpoint cleanup interrupted: %w", err)
-		}
+	if interrupted == nil {
+		interrupted = ctx.Err()
+	}
+	if interrupted != nil {
+		return fmt.Errorf("executor: completed-checkpoint cleanup interrupted: %w", interrupted)
 	}
 	return nil
 }

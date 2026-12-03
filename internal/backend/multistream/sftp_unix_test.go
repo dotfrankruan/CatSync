@@ -124,14 +124,14 @@ func unquoteShellWord(s string) string {
 // publish layer uses — touch (ns-precision mtime) and test -ef — in Go so
 // the semantics match GNU/Linux precisely regardless of the host OS.
 func runRemoteCommand(args []string) int {
-	// Skip CatSync's leading SSH options (including -p's operand), then the
-	// [user@]host token.
+	// Skip CatSync's leading SSH options (including the operands of -p and
+	// -o, as in -o BatchMode=yes), then the [user@]host token.
 	i := 0
 	for i < len(args) {
 		switch args[i] {
 		case "-6", "-T", "-s":
 			i++
-		case "-p":
+		case "-p", "-o":
 			if i+1 >= len(args) {
 				return 2
 			}

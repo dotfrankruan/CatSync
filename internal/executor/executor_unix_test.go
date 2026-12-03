@@ -22,6 +22,7 @@ import (
 
 	"github.com/dotfrankruan/CatSync/internal/backend"
 	"github.com/dotfrankruan/CatSync/internal/backend/multistream"
+	"github.com/dotfrankruan/CatSync/internal/discovery"
 	"github.com/dotfrankruan/CatSync/internal/epochtime"
 	"github.com/dotfrankruan/CatSync/internal/state"
 	"github.com/dotfrankruan/CatSync/internal/target"
@@ -48,6 +49,12 @@ type harness struct {
 	logPath   string
 	progs     map[string]string
 	remoteDir string
+	// probeFails makes the mock ssh reject the BatchMode no-prompt probe,
+	// as a configuration that needs a password or passphrase would.
+	probeFails bool
+	// probeSleepMS makes the mock ssh's BatchMode probe hang this long, like
+	// a security key waiting for a touch.
+	probeSleepMS int
 }
 
 func newHarness(t *testing.T) *harness {
@@ -154,8 +161,18 @@ func (h *harness) writeScript(tool, config string) {
 	// ssh invocation before any transfer. Every mock ssh accepts that
 	// precondition by default; tests that exercise its failure use a more
 	// specific script.
+	// The BatchMode no-prompt probe that lets transfer stages overlap
+	// succeeds by default too.
 	if tool == "ssh" {
-		config = "match=[ -L \nexit=0\n---\n" + config
+		probeExit := "0"
+		if h.probeFails {
+			probeExit = "255"
+		}
+		probe := "exit=" + probeExit + "\n"
+		if h.probeSleepMS > 0 {
+			probe = fmt.Sprintf("sleep_ms=%d\n%s", h.probeSleepMS, probe)
+		}
+		config = "match=[ -L \nexit=0\n---\nmatch=" + discovery.NoPromptProbeCommand + "\n" + probe + "---\n" + config
 	}
 	dir := filepath.Join(h.scriptDir, tool)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -292,6 +309,9 @@ func TestSyncAutoFreshDest(t *testing.T) {
 
 	cfg := h.configNative()
 	cfg.Verify = state.VerifyNone
+	// The large file's data waits until both of its --streams 2 handles
+	// exist, so its pool always dials both sessions.
+	cfg.Env = h.nativeEnv(mockexec.EnvSFTPHoldData + "=2")
 	run, err := Sync(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
@@ -370,9 +390,19 @@ func TestSyncAutoFreshDest(t *testing.T) {
 	if !fiFinal.ModTime().Equal(fiSrc.ModTime()) {
 		t.Errorf("final mtime = %v, want source mtime %v", fiFinal.ModTime(), fiSrc.ModTime())
 	}
-	// SFTP sessions happened: the hardlink probe plus the transfer pool.
-	if got := len(sftpSessionInvocations(invs)); got < 2 {
-		t.Errorf("sftp sessions = %d, want at least 2 (probe + transfer)", got)
+	// Exactly the large file's two sessions (--streams 2): the small-file
+	// and large-file stages overlap here (the no-prompt probe succeeds), so
+	// the pool is NoPrompt: no pool-level BatchMode probe session, and
+	// every session (session 0 included) carries BatchMode. The hardlink
+	// capability check runs on session 0.
+	sessions := sftpSessionInvocations(invs)
+	if len(sessions) != 2 {
+		t.Errorf("sftp sessions = %d, want exactly 2 (the pool of --streams 2, no probe session)", len(sessions))
+	}
+	for _, inv := range sessions {
+		if !hasBatchMode(inv.Args) {
+			t.Errorf("sftp session %q lacks BatchMode while stages overlap", inv.Args)
+		}
 	}
 	// The remote temp was cleaned after completion.
 	entries, err := os.ReadDir(h.remoteDir)
@@ -677,6 +707,9 @@ stdout_file=`+post+`
 
 	cfg := h.configNative()
 	cfg.Verify = state.VerifyNone
+	// big-new's data waits for both of its --streams 2 handles, so its pool
+	// always dials both sessions.
+	cfg.Env = h.nativeEnv(mockexec.EnvSFTPHoldData + "=2")
 	run, err := Sync(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
@@ -753,8 +786,16 @@ stdout_file=`+post+`
 	}
 	// No double writers: the destination path of the native file is only
 	// in the native stage, and the conservative rsync only got big-mod.
-	if got := len(sftpSessionInvocations(invs)); got < 2 {
-		t.Errorf("sftp sessions = %d, want at least 2", got)
+	// Its pool is NoPrompt while stages overlap: exactly its two sessions,
+	// no pool-level probe session, all with BatchMode.
+	sessions := sftpSessionInvocations(invs)
+	if len(sessions) != 2 {
+		t.Errorf("sftp sessions = %d, want exactly 2 (big-new's pool of --streams 2)", len(sessions))
+	}
+	for _, inv := range sessions {
+		if !hasBatchMode(inv.Args) {
+			t.Errorf("sftp session %q lacks BatchMode while stages overlap", inv.Args)
+		}
 	}
 }
 
@@ -1746,7 +1787,7 @@ func completedCheckpointExecutor(t *testing.T, h *harness, env []string) (*Execu
 	if err != nil {
 		t.Fatal(err)
 	}
-	tempPath := filepath.Join(h.remoteDir, ".catsync-tmp-cleanup")
+	tempPath := filepath.Join(h.remoteDir, ".catsync-tmp-big.bin-00112233445566778899aabb")
 	cp := filepath.Join(h.stateDir, "checkpoints", id, "cleanup.nativeckpt")
 	ckpt, err := multistream.NewCheckpoint("big.bin", 0, time.Unix(1, 0),
 		"u@h:"+filepath.Join(h.remoteDir, "big.bin"), tempPath, 16)
@@ -1822,7 +1863,8 @@ func TestRetireCompletedCheckpointsPreCancelled(t *testing.T) {
 // TestRetireCompletedCheckpointsMidCancellation proves the caller's context
 // reaches the interactive ssh session: cancellation unblocks its handshake,
 // kills and reaps the process, and returns promptly without changing the
-// already-durable completed status.
+// already-durable completed status, and keeps the checkpoint reference of
+// the task whose temp it could not remove.
 func TestRetireCompletedCheckpointsMidCancellation(t *testing.T) {
 	h := newHarness(t)
 	ready := filepath.Join(t.TempDir(), "ssh-ready")
@@ -1865,11 +1907,13 @@ func TestRetireCompletedCheckpointsMidCancellation(t *testing.T) {
 	if loaded.Tasks[0].Status != state.StatusCompleted {
 		t.Errorf("completed task changed to %s", loaded.Tasks[0].Status)
 	}
-	if loaded.Tasks[0].Checkpoint != "" {
-		t.Errorf("durably retired checkpoint reference = %q, want empty", loaded.Tasks[0].Checkpoint)
+	// The temp removal was interrupted: the checkpoint that names the temp
+	// stays referenced (and on disk), so the next resume retries it.
+	if loaded.Tasks[0].Checkpoint != cp {
+		t.Errorf("checkpoint reference = %q, want %q kept for the next resume", loaded.Tasks[0].Checkpoint, cp)
 	}
-	if _, err := os.Stat(cp); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("retired checkpoint file still exists: %v", err)
+	if _, err := os.Stat(cp); err != nil {
+		t.Errorf("checkpoint file of an unfinished cleanup is gone: %v", err)
 	}
 }
 
@@ -3141,9 +3185,10 @@ func TestNativeHardlinkUnsupportedForcedFails(t *testing.T) {
 	}
 }
 
-// TestRemoteTempCleanupFailureKeepsFinal: a failing remote temp removal is
-// a warning only — the published final stays intact and the run is already
-// complete.
+// TestRemoteTempCleanupFailureKeepsFinal: temp cleanup removes only
+// CatSync's own temp of the task. A path that is not (the final itself, a
+// foreign name) or an own name that is not a regular file is refused with
+// a warning, and the published final stays intact.
 func TestRemoteTempCleanupFailureKeepsFinal(t *testing.T) {
 	h, cfg := mscpOnlyHarness(t)
 	run, err := Sync(context.Background(), cfg)
@@ -3154,6 +3199,14 @@ func TestRemoteTempCleanupFailureKeepsFinal(t *testing.T) {
 	want, err := os.ReadFile(final)
 	if err != nil {
 		t.Fatalf("published final missing: %v", err)
+	}
+	foreign := filepath.Join(h.remoteDir, "other.txt")
+	if err := os.WriteFile(foreign, []byte("not ours"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ownDir := filepath.Join(h.remoteDir, ".catsync-tmp-big.bin-0123456789abcdef01234567")
+	if err := os.Mkdir(ownDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
 
 	var stderr bytes.Buffer
@@ -3167,11 +3220,18 @@ func TestRemoteTempCleanupFailureKeepsFinal(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.run = run
-	// A path that cannot be removed: the helper reports failure, the
-	// cleanup logs and returns, and the final is untouched.
-	e.removeRemoteTemp(context.Background(), filepath.Join(h.remoteDir, "no-such-dir", "no-such-temp"))
-	if !strings.Contains(stderr.String(), "remove remote temp") {
-		t.Errorf("stderr = %q, want a cleanup warning", stderr.String())
+	task := &run.Tasks[0]
+	for _, p := range []string{final, foreign, ownDir} {
+		stderr.Reset()
+		if !e.removePublishedTemp(context.Background(), nil, task, p, false) {
+			t.Errorf("removePublishedTemp(%s) asked for a retry of a path it must never remove", p)
+		}
+		if !strings.Contains(stderr.String(), "not removing") {
+			t.Errorf("removePublishedTemp(%s): stderr = %q, want a refusal warning", p, stderr.String())
+		}
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("%s was removed: %v", p, err)
+		}
 	}
 	got, err := os.ReadFile(final)
 	if err != nil {
@@ -3677,24 +3737,30 @@ func TestMirrorRefusesSingleFileSource(t *testing.T) {
 // file with many streams is not inflated by --jobs.
 func TestConnectionPeak(t *testing.T) {
 	cases := []struct {
-		name                       string
-		large, small, conservative int
-		jobs, streams, wantPeak    int
+		name                                  string
+		large, sftpSmall, small, conservative int
+		jobs, streams, wantPeak               int
 	}{
-		{"single large file 32 streams", 1, 0, 0, 4, 32, 32},
-		{"two large files 32 streams", 2, 0, 0, 4, 32, 64},
+		{"single large file 32 streams", 1, 0, 0, 0, 4, 32, 32},
+		{"two large files 32 streams", 2, 0, 0, 0, 4, 32, 64},
 		// The native stage shares one pool capped at MaxSFTPStreams.
-		{"three large files 32 streams", 3, 0, 0, 4, 32, 64},
-		{"wide tree 16x16", 100, 0, 0, 16, 16, 64},
-		{"large bounded by jobs", 10, 0, 0, 2, 8, 16},
-		{"small-file only", 0, 100, 0, 8, 64, 8},
-		{"small-only uses jobs", 0, 3, 0, 8, 64, 3},
-		{"conservative only", 0, 0, 5, 4, 16, 4},
-		{"nothing to do", 0, 0, 0, 4, 4, 0},
+		{"three large files 32 streams", 3, 0, 0, 0, 4, 32, 64},
+		{"wide tree 16x16", 100, 0, 0, 0, 16, 16, 64},
+		{"large bounded by jobs", 10, 0, 0, 0, 2, 8, 16},
+		{"small-file only", 0, 0, 100, 0, 8, 64, 8},
+		{"small-only uses jobs", 0, 0, 3, 0, 8, 64, 3},
+		{"conservative only", 0, 0, 0, 5, 4, 16, 4},
+		{"nothing to do", 0, 0, 0, 0, 4, 4, 0},
+		// Overlapping new-file stages add up within min(jobs × streams, 64).
+		{"large and small overlap", 1, 0, 100, 0, 4, 4, 8},
+		{"overlap held to jobs × streams", 10, 0, 100, 0, 4, 4, 16},
+		{"overlap capped at 64", 100, 0, 100, 0, 16, 16, 64},
+		{"native small and large overlap", 1, 10, 0, 0, 4, 2, 6},
+		{"conservative runs alone", 1, 0, 0, 9, 8, 1, 8},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := connectionPeak(tc.large, tc.small, tc.conservative, tc.jobs, tc.streams); got != tc.wantPeak {
+			if got := connectionPeak(tc.large, tc.sftpSmall, tc.small, tc.conservative, tc.jobs, tc.streams); got != tc.wantPeak {
 				t.Errorf("peak = %d, want %d", got, tc.wantPeak)
 			}
 		})
@@ -4210,7 +4276,7 @@ func TestResumeReconcilesNativeFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The leftover temporary object from the interrupted transfer.
-	tempPath := filepath.Join(h.remoteDir, ".catsync-tmp-"+name+"-deadbeef")
+	tempPath := filepath.Join(h.remoteDir, ".catsync-tmp-"+name+"-deadbeefdeadbeefdeadbeef")
 	if err := os.WriteFile(tempPath, payload, 0o600); err != nil {
 		t.Fatal(err)
 	}

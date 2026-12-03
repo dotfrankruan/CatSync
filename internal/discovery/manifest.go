@@ -456,6 +456,28 @@ func EnsureDirCommandProgPort(prog string, dest target.Destination, ipv6 bool, p
 	return append(argv, script), nil
 }
 
+// NoPromptProbeCommand is the remote command of NoPromptProbeCommandProgPort.
+// It does nothing; the argument only makes the probe recognizable in process
+// listings and test scripts.
+const NoPromptProbeCommand = "true catsync-no-prompt-probe"
+
+// NoPromptProbeCommandProgPort builds one ssh invocation with
+// "-o BatchMode=yes" that runs a no-op remote command. Its success proves
+// that the ssh configuration (keys, agent, certificates, known_hosts,
+// ProxyJump) authenticates to dest without any interactive input. opts are
+// extra ssh options placed after -p, exactly as on the data streams whose
+// login the probe stands for (the connection-multiplexing opt-out).
+func NoPromptProbeCommandProgPort(prog string, dest target.Destination, ipv6 bool, port int, opts ...string) ([]string, error) {
+	argv, err := sshArgv(prog, dest, ipv6, port, opts)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(argv)+3)
+	out = append(out, argv[0], "-o", "BatchMode=yes")
+	out = append(out, argv[1:]...)
+	return append(out, NoPromptProbeCommand), nil
+}
+
 // sshArgv builds the leading tokens of an ssh invocation: program,
 // optional -6, optional -p PORT, the extra ssh options (connection
 // multiplexing; CatSync constants, never operand data), and the [user@]host

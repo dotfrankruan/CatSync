@@ -705,7 +705,7 @@ func TestSessionPoolProbeTimeoutSelectsEager(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed := events.find(EventDialFailed)
-	if len(failed) != 1 || !failed[0].Probe || !errors.Is(failed[0].Err, errDialTimeout) {
+	if len(failed) != 1 || !failed[0].Probe || !errors.Is(failed[0].Err, ErrDialTimeout) {
 		t.Fatalf("dial failures = %+v, want the timed-out probe", failed)
 	}
 	argvs := sftpArgvs(t, dir)
@@ -740,7 +740,7 @@ func TestSessionPoolRampDialTimeoutStopsRamp(t *testing.T) {
 	}
 	waitFor(t, "the ramp dials to time out", func() bool { return len(events.find(EventDialFailed)) == 2 })
 	for _, ev := range events.find(EventDialFailed) {
-		if !ev.Ramp || !errors.Is(ev.Err, errDialTimeout) {
+		if !ev.Ramp || !errors.Is(ev.Err, ErrDialTimeout) {
 			t.Errorf("dial failure = %+v, want a timed-out ramp dial", ev)
 		}
 	}

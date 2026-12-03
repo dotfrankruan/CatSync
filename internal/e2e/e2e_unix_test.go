@@ -26,7 +26,68 @@ var (
 	catsyncdBin   string
 	sshHarnessBin string
 	buildErr      error
+	// gnuRemoteDir holds find/touch links to GNU tools for the harness's
+	// remote side ("" when this host's own tools are GNU); gnuMissing
+	// names the tools neither provides.
+	gnuRemoteDir string
+	gnuMissing   []string
 )
+
+// gnuRemoteTools are the tools CatSync's ssh-transport remote commands
+// need in their GNU form: find for -printf (destination manifests, remote
+// identity) and touch for -d @EPOCH (published mtimes). The harness runs
+// the "remote" side on this host, where macOS ships BSD find and touch.
+var gnuRemoteTools = []string{"find", "touch"}
+
+// isGNU reports whether prog --version identifies a GNU tool. BSD find and
+// touch reject --version.
+func isGNU(prog string) bool {
+	out, err := exec.Command(prog, "--version").Output()
+	return err == nil && bytes.Contains(out, []byte("GNU"))
+}
+
+// prepareGNURemote links Homebrew's g-prefixed GNU tools (gfind from
+// findutils, gtouch from coreutils) under their plain names in dir/gnu for
+// each tool this host lacks in GNU form. It returns that directory, or ""
+// when no link was needed, and the tools it could not provide.
+func prepareGNURemote(dir string) (string, []string, error) {
+	shim := filepath.Join(dir, "gnu")
+	used := false
+	var missing []string
+	for _, tool := range gnuRemoteTools {
+		if isGNU(tool) {
+			continue
+		}
+		g, err := exec.LookPath("g" + tool)
+		if err != nil || !isGNU(g) {
+			missing = append(missing, tool)
+			continue
+		}
+		if err := os.MkdirAll(shim, 0o755); err != nil {
+			return "", nil, err
+		}
+		if err := os.Symlink(g, filepath.Join(shim, tool)); err != nil {
+			return "", nil, err
+		}
+		used = true
+	}
+	if !used {
+		shim = ""
+	}
+	return shim, missing, nil
+}
+
+// requireGNURemote skips a test that runs CatSync's ssh-transport remote
+// commands through the harness when this host cannot provide GNU find and
+// touch for them.
+func requireGNURemote(t *testing.T) {
+	t.Helper()
+	buildTools(t)
+	if len(gnuMissing) > 0 {
+		t.Skipf("the harness runs the remote side locally and needs GNU %s (on macOS: brew install findutils coreutils)",
+			strings.Join(gnuMissing, " and "))
+	}
+}
 
 func repoRoot(t *testing.T) string {
 	t.Helper()
@@ -91,6 +152,7 @@ func buildTools(t *testing.T) {
 				return
 			}
 		}
+		gnuRemoteDir, gnuMissing, buildErr = prepareGNURemote(binDir)
 	})
 	if buildErr != nil {
 		t.Fatal(buildErr)
@@ -142,6 +204,9 @@ func newRunEnv(t *testing.T, extraEnv ...string) *runEnv {
 		"CATSYNC_RSYNC="+findRsync(t),
 		"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 	)
+	if gnuRemoteDir != "" {
+		env = append(env, "CATSYNC_SSHH_REMOTE_PATH="+gnuRemoteDir)
+	}
 	env = append(env, extraEnv...)
 	return &runEnv{home: root, state: state, log: logPath, env: env}
 }

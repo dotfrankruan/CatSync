@@ -36,10 +36,15 @@ jobs:
       # macOS ships Apple openrsync at /usr/bin/rsync, which rejects the
       # --acls/--xattrs/--hard-links options the mirror tests exercise. Install
       # GNU rsync and put it ahead of /usr/bin.
-      - name: Install GNU rsync (macOS)
+      # The e2e ssh harness runs the "remote" side locally, and CatSync's
+      # remote commands need GNU find (-printf) and touch (-d @EPOCH).
+      # findutils and coreutils install them as gfind and gtouch only, so
+      # local commands still see the BSD tools; the e2e tests link them in
+      # for the harness's remote PATH.
+      - name: Install GNU rsync, findutils, coreutils (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install rsync
+          brew install rsync findutils coreutils
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
           "$(brew --prefix)/bin/rsync" --version | head -1
 

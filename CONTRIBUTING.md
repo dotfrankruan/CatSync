@@ -6,6 +6,9 @@
 - `rsync` (GNU rsync on macOS; Apple openrsync is not enough) and OpenSSH `sftp-server`
   for the integration tests. On Debian/Ubuntu: `sudo apt-get install rsync openssh-sftp-server`.
   Without them, tests that run real transfers fail with an SFTP handshake error.
+- On macOS, `brew install findutils coreutils` for the ssh-transport end-to-end tests: their
+  fake ssh runs the remote side locally, and CatSync's remote commands need GNU `find` and
+  `touch`. Without them those tests are skipped.
 - Optional: `golangci-lint` v2 and `govulncheck`.
 
 ## Build and test

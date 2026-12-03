@@ -43,6 +43,17 @@ func (e *Executor) newStagePool(ctx context.Context, stage string, files, stream
 	sp := &stagePool{stage: stage, rec: benchtiming.Open()}
 	cfg := e.remote.SFTPConfig()
 	cfg.OnEvent = sp.onEvent(e)
+	if ov := e.overlap; ov != nil {
+		// Overlapping stages: every session waits for a slot in the run's
+		// connection budget, and none may prompt.
+		cfg.Admit = ov.admitFor(stage)
+		cfg.NoPrompt = ov.noPrompt
+		// One login limit for the whole group: both pools, the rsync
+		// batches, and the helper commands.
+		if ov.logins != nil {
+			cfg.Handshake = ov.logins.acquire
+		}
+	}
 	sp.cfg = cfg
 	pool, err := multistream.NewSessionPool(ctx, cfg, nativePoolSessions(files, e.run.Config.Jobs, streams))
 	if err != nil {
@@ -59,6 +70,9 @@ func (e *Executor) newStagePool(ctx context.Context, stage string, files, stream
 func (sp *stagePool) onEvent(e *Executor) func(multistream.SessionEvent) {
 	prefix := strings.ReplaceAll(sp.stage, "-", "_")
 	return func(ev multistream.SessionEvent) {
+		if e.sessionEventHook != nil {
+			e.sessionEventHook(sp.stage, ev)
+		}
 		if sp.rec != nil {
 			name := prefix + "_" + ev.Kind.String()
 			if ev.Session >= 0 {
@@ -158,17 +172,4 @@ func (e *Executor) probeHardlinkWith(ctx context.Context, sp *stagePool) (bool, 
 		return false, err
 	}
 	return ok, nil
-}
-
-// removeRemoteTempWith is removeRemoteTemp on a pool session.
-func (e *Executor) removeRemoteTempWith(ctx context.Context, sp *stagePool, tempPath string) {
-	if tempPath == "" {
-		return
-	}
-	err := sp.withClient(ctx, func(c *sftp.Client) error {
-		return c.Remove(tempPath)
-	})
-	if err != nil {
-		e.warnf("%s: remove remote temp %s: %v (the published file is unaffected; clean up manually or rerun)", sp.stage, tempPath, err)
-	}
 }

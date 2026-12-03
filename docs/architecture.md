@@ -1,15 +1,18 @@
 # CatSync architecture
 
 CatSync is a local orchestrator. It discovers a source tree, plans one backend
-per path, runs the transfer in sequential stages with bounded parallelism, and
-verifies the result. The default transport uses only the system `ssh` and
+per path, runs the transfer stages with bounded parallelism (the stages that
+write new files at the same time when no connection can prompt), and verifies
+the result. The default transport uses only the system `ssh` and
 `rsync`; the optional daemon transport replaces the remote data path with a
 one-shot `catsyncd` and pinned mutual TLS.
 
 - **One owner per path.** Backends are immutable for a run, so two programs
   never write the same destination file.
-- **Stages are sequential.** Parallelism happens inside a stage, not between
-  stages that could race for destination metadata.
+- **Stages never share a path.** The stages that only create new files
+  (native-small, parallel-rsync, native-large) may run at the same time; the
+  conservative rsync stage, which also sets directory attributes, runs after
+  them, and the deleting mirror pass and verification run last.
 - **State is crash-aware.** Run state is atomic; native chunks are checkpointed
   after durability; destination locks are kernel advisory locks.
 - **Copy is safe by default.** Only `sync` can delete, and only after every
@@ -54,17 +57,168 @@ directory-root model.
    NUL-delimited GNU-find manifest.
 2. **Collect metadata** for the receiving side.
 3. **Persist the plan** and original working directory.
-4. **Small-file stage:** deterministic disjoint batches, safe parent creation,
-   then up to `--jobs` concurrent rsync processes.
-5. **Large-file stage:** native multistream for new large files.
-6. **Conservative stage:** rsync for existing/uncertain files.
-7. **Mirror stage** (`sync` only): full-tree archive reconciliation with
-   delayed deletion.
-8. **Verify** by size and optionally SHA-256, then save terminal state.
+4. **New-file stages**, at the same time when allowed (see
+   [Stage overlap](#stage-overlap)):
+   - **native-small:** native SFTP for new small files when rsync is missing;
+   - **parallel-rsync:** deterministic disjoint batches, safe parent
+     creation, then up to `--jobs` concurrent rsync processes;
+   - **native-large:** native multistream for new large files.
+5. **Conservative stage:** rsync for existing/uncertain files and for large
+   files native-large handed over.
+6. **Mirror stage** (`sync` only, and only when every earlier stage
+   succeeded): full-tree archive reconciliation with delayed deletion.
+7. **Verify** by size and optionally SHA-256, then save terminal state.
 
-Stages 4–6 do not delete. If remote metadata collection fails, auto mode routes
+Stages 4–5 do not delete. A failed stage is recorded and the other stages
+still run; only cancellation stops the run. If remote metadata collection fails, auto mode routes
 regular files to rsync. A failed upload destination manifest can fall back to
 rsync; a failed remote source manifest for a download fails closed.
+
+### Stage overlap
+
+The planner gives every path exactly one owner, so stages never write the same
+file. The ordering rules are about everything else they share:
+
+| Stage | Runs | Why |
+| --- | --- | --- |
+| native-small | with the other new-file stages | Creates new files only; its parents come from its own `mkdir -p`. |
+| parallel-rsync | with the other new-file stages, after native-small's routing decision | Uses `--no-implied-dirs`, so it creates files without touching directory attributes. native-small hands never-started files to it when the server lacks `hardlink@openssh.com`, so it waits for that decision (one hardlink probe). |
+| native-large | with the other new-file stages | Creates new files only. |
+| rsync (conservative) | after all three | It receives the large files native-large reroutes, and for uploads it creates implied parent directories and sets their mode and mtime, which could make a directory read-only under a running native write or be undone by one. Running it last keeps the final directory state the same as before. |
+| mirror-reconcile | after every transfer stage, `sync` only, only if none failed | The only stage that deletes; its full archive pass also repairs directory times. |
+| verification | last | Checks what the transfer stages wrote. |
+
+Directory mtimes: new-file stages that write into the same directory change
+its mtime in whatever order they finish. `copy` never promised directory times
+(only the conservative stage's implied directories get them, and it still runs
+last); `sync`'s final archive pass sets every directory's time.
+
+**Prompt-safety rule.** The new-file stages overlap only when nothing they
+start can ask for input:
+
+- The daemon transport never prompts (rsync goes through the local rsh agent,
+  SFTP and metadata over the data connection).
+- On the SSH transport, CatSync first runs one `ssh -o BatchMode=yes host true`
+  probe, bounded at 15 s. It logs in the way the data streams do: with
+  `--ssh-mux auto` it carries their `-o ControlMaster=no -o ControlPath=none`
+  opt-out, so the run's private master (see [SSH connections](#ssh-connections)),
+  which started in the foreground in `ensureRemote` before planning, cannot
+  make it pass while the streams would still need to authenticate; when
+  `ssh_config` has its own `ControlPath` (effective mode `off`), it uses that
+  master exactly like the streams. The deadline matters because BatchMode does not stop ssh from waiting, silently,
+  for a security key that needs a touch, so a probe that has not finished by
+  then counts as "may prompt" and the stages run one after another with a
+  message that names the likely cause. If it succeeds, every ssh started while the stages overlap (rsync's
+  `-e` transport, every SFTP session including a pool's first, the
+  `mkdir`/manifest helpers, and the per-file `touch`/`test -ef`/`find`
+  commands) carries `-o BatchMode=yes`, so a credential that
+  expires mid-run makes a connection fail instead of prompting. The helpers
+  still run through the master; BatchMode is part of their argv, so it also
+  applies when `sshmux.Master.Run` retries one over a direct connection or
+  OpenSSH falls back to one by itself. If the probe
+  fails, the stages run one after another exactly as before, and the
+  [SFTP session lifecycle](#sftp-session-lifecycle) rules apply. A pool of
+  an overlapping stage is in background mode from its first dial, so it has
+  no per-pool probe and can never select the eager (prompting) ramp: `Warm`,
+  which every native stage runs after routing and before its files start,
+  only waits for the first session there, and a server that rejects
+  BatchMode fails the stage instead of making it prompt. That first session
+  has the same BatchMode deadline as the pool's other BatchMode dials (15 s,
+  as there is no earlier dial to scale from); a stage whose BatchMode login
+  timed out is run again on its own after the overlapping stages returned,
+  where ssh may ask for input.
+- `--on-auth-failure retry` never prompts while stages overlap. A stage that
+  fails authentication is retried after every overlapping stage returned:
+  one prompt covers all failed stages, which then rerun one at a time with
+  the sequential connection behavior.
+- After those reruns, every later stage of the group that returned without
+  error but has pending tasks again runs once more, in order, until nothing
+  is pending or a pass makes no progress: a retried native-small that finds
+  no `hardlink@openssh.com` hands its files to parallel-rsync after
+  parallel-rsync ran.
+- The probe cannot see two weaker cases: a key added with `ssh-add -c`
+  asks for confirmation through the agent's askpass for every login (then
+  once per overlapping login), and a probe that used the user's own
+  ControlMaster connection (a `ControlPath` in `ssh_config`) proves nothing
+  once its `ControlPersist` expires (later logins then fail under BatchMode,
+  the fail-closed case, and go through the retry above). CatSync's private
+  master never serves the probe or a data stream.
+
+**Completion guard.** A run is completed only when every planned task ended
+completed, skipped, or unsupported. A task still pending or running after
+every stage (work that no stage took) fails the run with the count and the
+paths, exit status 1; the run stays resumable and the next resume transfers
+the files. Dry runs complete without transferring and never reach the
+guard.
+
+The probe runs only when at least two new-file stages have work.
+
+**Connection budget.** While the stages overlap, the rsync processes of
+parallel-rsync and the SFTP sessions of both native pools share one budget of
+`min(--jobs × --streams, 64)` connections. That is the number `--jobs ×
+--streams` has always described as the run's connection estimate, and no
+single stage needs more on its own, so a stage that runs alone is never
+throttled. parallel-rsync reserves its batch slots (at most `--jobs`, leaving
+at least one for each native pool) before any stage starts, and returns slots
+as its last batches finish. Each native stage with work reserves one slot for
+its pool's first session, so the other pool's concurrent background dials
+cannot take it (native-small's routing decision, which parallel-rsync waits
+for, needs that session). Every other SFTP dial, including the up to
+`DialConcurrency` concurrent background dials of each pool, waits for a free
+slot before its process starts and holds it until the session (or the failed
+dial) has been reaped, so the pools ramp up into whatever the batches leave
+and grow as they finish. Each stage keeps its own `--jobs` limit. Short
+helper calls (`mkdir`, manifest, the probe, the per-file `touch`/`test
+-ef`/`find`) are not counted, as before. When native-small may reroute files
+to parallel-rsync (an upload in auto mode with rsync installed) and
+parallel-rsync has no planned work, one slot is still kept for it until
+native-small's routing is decided, so rerouted files start at once instead of
+waiting for native-large's pool, which gives slots back only when it ends.
+
+**Login limit.** The budget counts connections, not logins in progress, and
+servers drop connections when too many are still logging in (sshd's
+`MaxStartups`, 10 by default over all clients; the daemon's TCP handshake
+slots). While stages overlap, one run-wide limit covers every login the group
+starts: both pools' dials (`SFTPConfig.Handshake`), the `mkdir`/manifest and
+per-file helpers that log in, and the rsync batches. A helper served as a
+session on the run's live ssh master makes no login and takes no slot
+(`sshmux.Master.RunGated` gates only the direct attempts: no master, a master
+given up, or the direct retry after a mux failure); without a master every
+helper takes one. Two direct logins happen inside a mux attempt, where CatSync
+cannot gate them: OpenSSH's own fallback when the server refuses a mux session
+(`MaxSessions`), and when the master died and its socket refuses connections.
+Each gives the master up or lowers its cap, so a run has at most a few of
+these, at most two at a time, and they carry BatchMode too. The limit is 4
+over ssh (what one pool dialed on its own before, leaving 6 of the default 10
+for other clients) and, over the daemon transport, the bound one pool used
+before: `min(4, MaxPendingHandshake/2)` over TCP, 4 over QUIC. Over TCP every
+handshake the group starts goes through it (pool dials, exec channels, and
+the control RPCs of the helpers), and with RPC keep-alive most of those RPCs
+reuse the idle connection and make no handshake at all, so the group stays at
+or below half the server's handshake slots, leaving the rest for the
+heartbeat and other clients. rsync's own ssh login cannot be
+observed, so a batch counts as logging in from just before rsync starts
+until its first progress output (which needs the remote side to be running),
+its exit, or 3 s, whichever comes first. A batch whose connection closed
+before the remote side sent a byte (rsync exit 255, "0 bytes received so
+far", not an authentication failure) is started again up to twice, after
+0.5 s and 1 s: with nothing received the remote rsync never ran, so the
+retry is a first attempt with the same options. `connectionPeak` (the plan-time warning)
+and the daemon capacity check use the summed peak of the overlapping stages
+(the daemon check already summed both SFTP pools and the rsync exec channels).
+The daemon's `--max-conns` check also adds the control RPC connections,
+`daemon.RPCConnBudget`: one per RPC in flight plus the keep-alive one. One
+stage at a time has at most `--jobs` RPCs in flight; when stages may overlap,
+both native stages run per-file RPCs for up to `min(files, --jobs)` files each
+and parallel-rsync can add one, so the check counts that sum when it is
+larger (`rpcConcurrency`).
+
+**Interruption and resume.** Cancelling the run cancels every overlapping
+stage. Running tasks return to pending (native files keep their checkpoints,
+rsync its partial files), the run is saved once as interrupted, and resume
+applies the same rules to what is left. The run-state format is
+unchanged. Native temps are never orphaned (see
+[Native temp cleanup](#native-temp-cleanup)).
 
 ## Transfer backends
 
@@ -93,10 +247,34 @@ remote helper is required.
 used for publish. Resume validates the checkpoint and temp object, skips
 durable ranges, and fails closed if the identity no longer matches.
 
+#### Native temp cleanup
+
+After the publish the temp is a second name of the final file, recorded only
+in the task's checkpoint (which exists before the temp does):
+
+- A completed task keeps its checkpoint reference until its temp is gone:
+  completion is persisted, then the temp is removed, then the checkpoint is
+  retired. Resume's cleanup pass removes a remaining temp before it clears
+  the reference.
+- A temp removal that finds the run interrupted (the stage's pool ends with
+  the cancelled context) dials one BatchMode session, which cannot prompt,
+  with a context that ignores the cancellation and gives up after 5 s.
+- A resume that restarts a transfer from scratch (no chunk recorded, and the
+  temp missing or not matching the plan, for example because the interrupt
+  came while the temp was being created) first removes the temp the
+  checkpoint names, so the old temp is not orphaned by the new one.
+- Only CatSync's own temp of that task is ever removed: a regular file in
+  the final's directory named `.catsync-tmp-<name>-<24 hex digits>`. The
+  final path and any other name are refused with a warning, and the final is
+  never touched.
+
 #### SFTP session lifecycle
 
 Each native stage (native-large and native-small, uploads and downloads) owns
-one shared session pool (`multistream.SessionPool`) for the whole stage:
+one shared session pool (`multistream.SessionPool`) for the whole stage. The
+rules below are for stages that run on their own; while stages overlap, every
+pool dial uses BatchMode from the first session on and waits for a slot in
+the run's connection budget (see [Stage overlap](#stage-overlap)):
 
 - **Size.** `min(files, --jobs) × --streams`, capped at 64
   (`MaxSFTPStreams`); native-small uses one stream per file. The stage never
@@ -134,8 +312,9 @@ one shared session pool (`multistream.SessionPool`) for the whole stage:
   at once, each with its own BatchMode deadline; the default is 4
   (`DefaultDialConcurrency`). sshd's default `MaxStartups 10:30:100` starts
   dropping new connections at random once 10 are unauthenticated at the same
-  time, counted over all clients; 4 per pool keeps two overlapping pools at
-  8 and leaves room for the per-file ssh helpers and other users, and with
+  time, counted over all clients; 4 per pool (and 4 for a whole overlapping
+  run, see the login limit under [Stage overlap](#stage-overlap)) leaves room
+  for other users, and with
   the default `--streams 4` it brings one file's sessions up in one login
   round trip. On the daemon's TCP transport every session is a TLS handshake
   that holds one of the server's `MaxPendingHandshake` slots (a connection
@@ -148,8 +327,13 @@ one shared session pool (`multistream.SessionPool`) for the whole stage:
   reserved until its session is reaped, and a finished dial joins the pool in
   the same step that frees its slot, so live sessions, dials in flight, and
   lost sessions still being reaped never add up to more than the pool size.
-  A per-dial admission hook (a global connection budget) fits between the
-  reservation and the dial, before its deadline starts.
+  With `SFTPConfig.Admit` (the overlap's connection budget), every dial,
+  sequential or concurrent, waits for admission between the reservation and
+  the dial, before its deadline starts and without events; the slot is
+  returned once the failed dial or the session has been reaped (also for a
+  dial aborted by Close or one that completes during Close). A dial waiting
+  for admission counts against the pool size and `DialConcurrency` but not
+  against `PoolStats.Started` or `Peak`, which count connections.
 - **Interactive authentication.** The first session is dialed exactly as
   before and may prompt. For system ssh, `Warm` then dials a probe with
   `-o BatchMode=yes`. If the probe authenticates, nothing in the
@@ -160,16 +344,18 @@ one shared session pool (`multistream.SessionPool`) for the whole stage:
   BatchMode inside `Warm`, after a one-line note, so prompts appear one at a
   time and before any file's progress. A BatchMode dial (the probe or a
   background dial) that has not finished after 5 s plus twice the first
-  dial's time is aborted, because OpenSSH under BatchMode still waits,
+  dial's time (15 s for session 0 of a `NoPrompt` pool, which has nothing to
+  scale from) is aborted with `ErrDialTimeout`, because OpenSSH under BatchMode still waits,
   silently, for a FIDO touch: a timed-out probe selects the eager ramp, a
   timed-out background dial stops the ramp. A stage routed to rsync dials
   only the first session (one prompt for a password user). The daemon
   transport never prompts and always ramps in the background. The per-file
   `touch`/`test -ef`/`find` helpers are separate `ssh` processes without
-  BatchMode and are not covered by this rule. With `--ssh-mux auto` they run
-  through the run's master (see [SSH connections](#ssh-connections)) and make
-  no login; without a usable master each one logs in, and may prompt, on its
-  own.
+  BatchMode and are not covered by this rule, except while stages overlap
+  (`SFTPConfig.NoPrompt`), where they carry BatchMode too. With
+  `--ssh-mux auto` they run through the run's master (see
+  [SSH connections](#ssh-connections)) and make no login; without a usable
+  master each one logs in on its own, and may prompt unless stages overlap.
 - **Failures.** The pool's first session failing fails the stage's tasks with
   the cause (checkpoints kept; an authentication cause still triggers
   `--on-auth-failure retry`). A later dial failing only stops the ramp: no
@@ -227,8 +413,12 @@ backend, status, checkpoint reference, attempts, and errors.
   task instead of copying it.
 - State writes use temp-file + rename. Batch running-intent is one atomic save;
   cancellation is checked before launch.
-- A completion is persisted before its checkpoint is retired. Crash recovery
-  therefore sees either a live checkpoint reference or a harmless orphan.
+- A completion is persisted before its checkpoint is retired (for native
+  tasks, also before the temp the checkpoint names is removed). Crash
+  recovery therefore sees either a live checkpoint reference or a harmless
+  orphan.
+- A run is completed only when no task is left pending or running (see the
+  completion guard under [Stage overlap](#stage-overlap)).
 - Resume repairs references on already-completed tasks and removes the
   checkpoint directory after a fully successful run.
 
@@ -340,7 +530,8 @@ refuses. It never closes an RPC connection with a request in progress, or
 an SFTP or exec connection. Before a direct-TCP transfer starts, the client
 checks that the planned SFTP and exec peak, plus `--jobs` + 1 control RPC
 connections (one per-file RPC per job, and one for sequential RPCs and the
-heartbeat), fits `--max-conns`. If it does not, the run fails with
+heartbeat; more when transfer stages overlap, see
+[Stage overlap](#stage-overlap)), fits `--max-conns`. If it does not, the run fails with
 `CONNECTION_LIMIT` before anything is written.
 
 The server can close an idle connection just as the client sends a request
@@ -406,7 +597,7 @@ With the SSH transport, CatSync starts two kinds of `ssh` process:
 
 | Kind | Examples | Multiplexing (`--ssh-mux auto`, Unix) |
 | --- | --- | --- |
-| Data streams | `ssh -s sftp` sessions, rsync `-e ssh` | Always opt out: `-o ControlMaster=no -o ControlPath=none` |
+| Data streams | `ssh -s sftp` sessions (including the pool's BatchMode probe), rsync `-e ssh`, and the overlap's no-prompt probe, which stands for them | Always opt out: `-o ControlMaster=no -o ControlPath=none` |
 | Short commands | manifest, `mkdir -p`, root check, `touch`, `test -ef`, identity, SHA-256 | Through the run's master: `-o ControlMaster=no -o ControlPath=<private socket>` |
 
 `startSSHMux` runs once from `ensureRemote`, before planning. It first runs
@@ -423,7 +614,8 @@ process group after authenticating, and the group cleanup in `process.Run`
 would race that step and could kill a ProxyCommand helper the master still
 needs.
 
-Every short command runs through `sshmux.Master.Run`:
+Every short command runs through `sshmux.Master.Run` (`RunGated` from the
+executor, which applies the overlap's login limit to direct attempts only):
 
 - A gate allows two mux clients at a time (`DefaultMaxClients`), so the
   master's connection stays within common sshd `MaxSessions` values.
@@ -446,6 +638,20 @@ Every short command runs through `sshmux.Master.Run`:
   master's hello. Any mux client counts as activity for OpenSSH, so this keeps
   the 60-second `ControlPersist` from expiring during long data stages, and a
   refused connection marks the master dead.
+
+While transfer stages overlap (see [Stage overlap](#stage-overlap)), every
+ssh argv also carries `-o BatchMode=yes`: data streams after the opt-out,
+short commands after the program. A short command keeps it when `Run`
+rewrites `ControlPath` to `none` for a direct retry, and OpenSSH's own direct
+fallback uses the same argv, so no fallback can prompt during the overlap.
+The master is never started then: it starts once, in the foreground, before
+planning.
+
+With the user's own master (`ssh -G` shows a `ControlPath`, effective mode
+`off`), CatSync adds no `ControlMaster`/`ControlPath` option anywhere; the
+pool's BatchMode probe and background dials, the overlap's no-prompt probe,
+and the BatchMode helpers then all go through the user's master as
+`ssh_config` says.
 
 Signals: `signalContext` handles SIGINT, SIGTERM, and SIGHUP (unless SIGHUP is
 ignored, as under `nohup`). The first cancels the run, so the deferred cleanup

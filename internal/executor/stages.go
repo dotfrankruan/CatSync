@@ -12,11 +12,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/dotfrankruan/CatSync/internal/backend"
 	"github.com/dotfrankruan/CatSync/internal/backend/rsync"
 	"github.com/dotfrankruan/CatSync/internal/discovery"
 	"github.com/dotfrankruan/CatSync/internal/partition"
+	"github.com/dotfrankruan/CatSync/internal/process"
 	"github.com/dotfrankruan/CatSync/internal/state"
 	"github.com/dotfrankruan/CatSync/internal/target"
 )
@@ -175,7 +178,7 @@ func (e *Executor) smallFileStage(ctx context.Context) error {
 				dirs = append(dirs, d)
 			}
 			sort.Strings(dirs)
-			if err := e.remote.MkdirParents(ctx, dirs); err != nil {
+			if err := e.gateRemoteOp(ctx, func() error { return e.remote.MkdirParents(ctx, dirs) }); err != nil {
 				if ferr := e.failBatch(e.tasksAt(idxs), fmt.Sprintf("create remote parent directories: %v", err)); ferr != nil {
 					return ferr
 				}
@@ -188,6 +191,25 @@ func (e *Executor) smallFileStage(ctx context.Context) error {
 	if jobs > len(batches) {
 		jobs = len(batches)
 	}
+	// While stages overlap, the batches run in slots of the shared
+	// connection budget; slots this stage no longer needs (its last batches
+	// are running) go back to the native pools at once.
+	jobs, releaseSlots, err := e.smallFileSlots(ctx, jobs)
+	if err != nil {
+		// Only cancellation ends the wait; no task was marked running.
+		return err
+	}
+	var slotMu sync.Mutex
+	held := jobs
+	releaseSlot := func(n int) {
+		slotMu.Lock()
+		n = min(n, held)
+		held -= n
+		slotMu.Unlock()
+		releaseSlots(n)
+	}
+	defer releaseSlot(jobs)
+	var launchedAll atomic.Bool
 	e.logf("stage parallel-rsync: %d small file(s), %d batch(es), up to %d concurrent rsync process(es)",
 		len(items), len(batches), jobs)
 
@@ -222,7 +244,12 @@ launch:
 		wg.Add(1)
 		go func(bi int) {
 			defer wg.Done()
-			defer func() { <-sem }()
+			defer func() {
+				<-sem
+				if launchedAll.Load() {
+					releaseSlot(1)
+				}
+			}()
 			results[bi] = e.runSmallBatch(ctx, stageCtx, batches[bi], byPath)
 			if results[bi].err != nil {
 				// First failure wins: cancel the rest of the stage.
@@ -230,6 +257,7 @@ launch:
 			}
 		}(bi)
 	}
+	launchedAll.Store(true)
 	wg.Wait()
 
 	// Deterministic aggregation: report batch diagnostics in batch order,
@@ -370,7 +398,9 @@ func (e *Executor) runSmallBatch(ctx, stageCtx context.Context, batch partition.
 		Stderr:        &stderr,
 		Progress:      e.addProgress,
 	}
-	if err := e.withConnection(func() error { return cfg.Run(stageCtx) }); err != nil {
+	// Overlapping stages: rsync's ssh must fail rather than prompt.
+	cfg.SSH.BatchMode = e.overlapNoPrompt()
+	if err := e.runRsyncBatch(stageCtx, &cfg, &stdout, &stderr); err != nil {
 		out.stderr = stderr.String()
 		if stageCtx.Err() != nil {
 			// Cancelled by the caller or by a sibling batch failure: the
@@ -424,6 +454,73 @@ func (e *Executor) runSmallBatch(ctx, stageCtx context.Context, batch partition.
 	return out
 }
 
+// rsyncLoginRetries is how many times a batch whose login was dropped is
+// started again while stages overlap, and rsyncLoginBackoff the first wait
+// (doubled for the next attempt).
+const rsyncLoginRetries = 2
+
+var rsyncLoginBackoff = 500 * time.Millisecond
+
+// runRsyncBatch runs one rsync batch. While stages overlap it holds a slot
+// of the run-wide login limit for the batch's login (see rsyncLogin), and a
+// batch whose connection was dropped before the remote side sent anything
+// (droppedLogin: for example sshd's MaxStartups refusing a connection) is
+// started again up to rsyncLoginRetries times. That retry is a first
+// attempt again: with 0 bytes received the remote rsync never ran, so
+// nothing was written, and the batch's options are the same.
+func (e *Executor) runRsyncBatch(ctx context.Context, cfg *rsync.Config, stdout, stderr *bytes.Buffer) error {
+	backoff := rsyncLoginBackoff
+	for attempt := 0; ; attempt++ {
+		stdout.Reset()
+		stderr.Reset()
+		err := e.runRsyncOnce(ctx, cfg, stdout)
+		if err == nil || ctx.Err() != nil || e.overlap == nil || attempt >= rsyncLoginRetries || !droppedLogin(err, stderr.String()) {
+			return err
+		}
+		e.warnf("parallel-rsync: the connection was closed before rsync logged in (%s); starting the batch again in %v", firstLine(stderr.String()), backoff)
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return err
+		}
+		backoff *= 2
+	}
+}
+
+// runRsyncOnce starts rsync once under the run-wide login limit.
+func (e *Executor) runRsyncOnce(ctx context.Context, cfg *rsync.Config, stdout *bytes.Buffer) error {
+	loggedIn, err := e.rsyncLogin(ctx)
+	if err != nil {
+		return err
+	}
+	defer loggedIn()
+	run := *cfg
+	run.Stdout = &firstWriteWriter{w: stdout, first: loggedIn}
+	if cfg.Progress != nil {
+		progress := cfg.Progress
+		var once sync.Once
+		run.Progress = func(n uint64) {
+			once.Do(loggedIn)
+			progress(n)
+		}
+	}
+	return e.withConnection(func() error { return run.Run(ctx) })
+}
+
+// droppedLogin reports whether an rsync failure is a connection closed
+// before the remote side sent a single byte, other than an authentication
+// rejection: rsync exits 255 when its remote shell does (ssh's own failure
+// status) and reports "connection unexpectedly closed (0 bytes received so
+// far)".
+func droppedLogin(err error, stderr string) bool {
+	var exit *process.ExitError
+	if !errors.As(err, &exit) || exit.Code != 255 {
+		return false
+	}
+	return strings.Contains(stderr, "connection unexpectedly closed (0 bytes received so far)") &&
+		!backend.AuthFailure(stderr)
+}
+
 // revertToPending returns running tasks to pending with a cancellation
 // note, persisting the transition once for the whole batch. Like every
 // batch transition it is atomic: runMu is held across the mutation and the
@@ -464,15 +561,7 @@ func quoteAll(paths []string, max int) []string {
 //  2. Only then is the checkpoint reference cleared (its own save) and the
 //     file removed (best-effort, harmless if orphaned).
 func (e *Executor) completeTask(t *state.Task) error {
-	e.runMu.Lock()
-	prevStatus, prevErr := t.Status, t.Error
-	t.Status = state.StatusCompleted
-	t.Error = ""
-	e.runMu.Unlock()
-	if err := e.saveRun(); err != nil {
-		e.runMu.Lock()
-		t.Status, t.Error = prevStatus, prevErr
-		e.runMu.Unlock()
+	if err := e.markCompleted(t); err != nil {
 		return err
 	}
 	return e.retireCheckpoint(t)
@@ -698,7 +787,12 @@ func (e *Executor) remoteSourceOperand() target.Destination {
 // only tasks whose regular-file size and nanosecond mtime still match the
 // immutable plan.
 func (e *Executor) recheckRemoteSource(ctx context.Context, tasks []*state.Task, phase string) ([]*state.Task, error) {
-	_, _, entries, err := e.remote.SourceManifest(ctx)
+	var entries []discovery.Entry
+	err := e.gateRemoteOp(ctx, func() error {
+		var err error
+		_, _, entries, err = e.remote.SourceManifest(ctx)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("remote source revalidation %s: %w", phase, err)
 	}
@@ -906,20 +1000,12 @@ func (e *Executor) verifyStage(ctx context.Context) error {
 }
 
 func (e *Executor) completeVerifiedTask(ctx context.Context, t *state.Task) error {
-	// Native large tasks: remember the temp path from the checkpoint before
-	// completeTask retires it, then remove the temp only after completed is
-	// durable.
-	tempPath := ""
+	// Native tasks: the temp path comes from the checkpoint, which stays
+	// referenced until the temp is gone (see completeNativeTask).
 	if t.Backend == state.BackendMSCP || t.Backend == state.BackendSFTP {
-		tempPath = e.nativeTempPath(t)
+		return e.completeNativeTask(ctx, nil, t, e.nativeTempPath(t))
 	}
-	if err := e.completeTask(t); err != nil {
-		return err
-	}
-	if tempPath != "" {
-		e.removeNativeTemp(ctx, tempPath)
-	}
-	return nil
+	return e.completeTask(t)
 }
 
 // targetRemoteJoin joins the remote destination root with a slash-separated

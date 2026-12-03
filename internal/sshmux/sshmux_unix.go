@@ -165,12 +165,45 @@ func (m *Master) Usable() bool { return m != nil && !m.dead.Load() }
 // failure model. A spec that does not use this master's socket runs
 // unchanged; a nil Master runs every spec unchanged.
 func (m *Master) Run(ctx context.Context, spec process.Spec) error {
+	return m.RunGated(ctx, spec, nil)
+}
+
+// RunGated is Run with a login gate: every attempt that connects directly
+// (a nil Master, a spec without this master's socket, a master already
+// given up, and the direct retry after a mux failure) runs inside
+// direct(ctx, run), while the attempt through a live master runs without
+// it, because a session on the master's connection is no new login. A nil
+// direct runs every attempt as is.
+//
+// Two kinds of direct login happen inside a mux attempt, where direct
+// cannot see them, because OpenSSH's own client falls back to a direct
+// connection (see aux.go):
+//   - the server refuses the mux session (MaxSessions). Each refusal
+//     lowers the concurrency cap, and a refusal at a cap of one gives the
+//     master up, so a run has at most MaxClients (DefaultMaxClients, 2)
+//     of these;
+//   - the master died and its stale socket refuses connections. The
+//     attempts already in flight (at most the cap) and the ones that start
+//     before the first of them reports it fall back; the first report gives
+//     the master up, as does the keepalive probe.
+//
+// So at most a few logins per run escape direct, at most the cap at any
+// moment. They carry the spec's own options (BatchMode included) like any
+// direct attempt, so they cannot prompt when the caller asked for
+// BatchMode.
+func (m *Master) RunGated(ctx context.Context, spec process.Spec, direct func(ctx context.Context, run func() error) error) error {
+	runDirect := func(spec process.Spec) error {
+		if direct == nil {
+			return process.Run(ctx, spec)
+		}
+		return direct(ctx, func() error { return process.Run(ctx, spec) })
+	}
 	if m == nil || !usesSocket(spec.Args, m.sock) {
-		return process.Run(ctx, spec)
+		return runDirect(spec)
 	}
 	if m.dead.Load() {
 		spec.Args = directArgs(spec.Args, m.sock)
-		return process.Run(ctx, spec)
+		return runDirect(spec)
 	}
 	if err := m.gate.acquire(ctx); err != nil {
 		return fmt.Errorf("process: %s: %w", spec.Name, err)
@@ -205,7 +238,7 @@ func (m *Master) Run(ctx context.Context, spec process.Spec) error {
 	}
 	retry := spec
 	retry.Args = directArgs(spec.Args, m.sock)
-	return process.Run(ctx, retry)
+	return runDirect(retry)
 }
 
 // markDead stops routing through the master and warns once.

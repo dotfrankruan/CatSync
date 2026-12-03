@@ -18,7 +18,14 @@ func remoteFileIdentity(ctx context.Context, cfg SFTPConfig, remotePath string) 
 		return 0, time.Time{}, err
 	}
 	if cfg.RemoteIdentity != nil {
-		return cfg.RemoteIdentity(ctx, remotePath)
+		var size uint64
+		var mtime time.Time
+		err := cfg.gated(ctx, func() error {
+			var err error
+			size, mtime, err = cfg.RemoteIdentity(ctx, remotePath)
+			return err
+		})
+		return size, mtime, err
 	}
 	q := discovery.ShellQuote(remotePath)
 	script := "if [ -f " + q + " ] && [ ! -L " + q + " ]; then find " + q + " -maxdepth 0 -printf 'file\\0%s\\0%T@\\0'; else exit 44; fi"
