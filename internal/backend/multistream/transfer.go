@@ -351,7 +351,7 @@ func copyAndPublish(ctx context.Context, sourceAbs string, size uint64, mtime ti
 	}
 	stopJoin := lease.Follow(func(session int, c *sftp.Client) {
 		if err := pool.AddClient(c, session); err != nil && !errors.Is(err, ErrWriterPoolClosed) {
-			opts.SFTP.emit(opts.started, SessionEvent{Kind: EventHandleJoinFailed, Session: session, Err: err})
+			opts.reportJoinFailure(ctx, lease, session, err)
 		}
 	})
 	defer stopJoin()
@@ -442,6 +442,30 @@ func validateFinalPath(finalPath string) error {
 		return fmt.Errorf("%w: final path must not be the root", ErrInvalidRemoteTemp)
 	}
 	return nil
+}
+
+// reportJoinFailure reports a late handle that could not open on session
+// as EventHandleJoinFailed, unless the failure is caused by an interrupt.
+//
+// Cancelling ctx or the pool's context, or closing the pool, closes every
+// session; a session handed to the file at that moment (a ramp session, or
+// one another file left idle as it stopped) then fails to open with
+// "file already closed", "broken pipe", EOF, or a context error. Those are
+// not reported. The error alone cannot tell them apart from a session that
+// really died (which fails the same way), so the decision rests on the
+// context and pool state: each is set before any session is closed on its
+// account, so a failure it caused is always seen after it.
+//
+// A handle that found the temp or source changed (it poisoned the pool) is
+// always reported: no teardown can produce a successful stat of the wrong
+// object. Reporting is all this decides; the pool's poisoning and the
+// durability barrier do not depend on it.
+func (o *TransferOptions) reportJoinFailure(ctx context.Context, lease *Lease, session int, err error) {
+	poisoned := errors.Is(err, ErrRemoteTempMismatch) || errors.Is(err, errSourceMismatch)
+	if !poisoned && (ctx.Err() != nil || lease.stopping()) {
+		return
+	}
+	o.SFTP.emit(o.started, SessionEvent{Kind: EventHandleJoinFailed, Session: session, Err: err})
 }
 
 // progressHook wraps OnProgress with the first-write timing event. Without
