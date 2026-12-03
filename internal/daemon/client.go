@@ -965,16 +965,9 @@ func (c *Client) post(ctx context.Context, path string, req, out any) error {
 	if err != nil {
 		return protocol.NewError(protocol.CodeInternal, "encode request: %v", err)
 	}
-	url := "http://" + c.dialAddr + path
-	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(string(body)))
+	resp, err := c.doRPC(ctx, path, body)
 	if err != nil {
-		return protocol.NewError(protocol.CodeInternal, "build request: %v", err)
-	}
-	hreq.Header.Set("Content-Type", "application/json")
-	markReplayable(hreq, path)
-	resp, err := c.http.Do(hreq)
-	if err != nil {
-		return protocol.NewError(protocol.CodeControlChannelLost, "rpc %s: %v", path, err)
+		return err
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, protocol.MaxRPCBodyBytes))
@@ -1013,16 +1006,9 @@ func (c *Client) streamNDJSON(ctx context.Context, path string, req any, onRecor
 	if err != nil {
 		return 0, protocol.NewError(protocol.CodeInternal, "encode request: %v", err)
 	}
-	url := "http://" + c.dialAddr + path
-	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(string(body)))
+	resp, err := c.doRPC(ctx, path, body)
 	if err != nil {
-		return 0, protocol.NewError(protocol.CodeInternal, "build request: %v", err)
-	}
-	hreq.Header.Set("Content-Type", "application/json")
-	markReplayable(hreq, path)
-	resp, err := c.http.Do(hreq)
-	if err != nil {
-		return 0, protocol.NewError(protocol.CodeControlChannelLost, "rpc %s: %v", path, err)
+		return 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

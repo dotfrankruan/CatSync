@@ -388,6 +388,57 @@ func TestRPCUnlistedRouteIsNotReplayed(t *testing.T) {
 	}
 }
 
+// net/http does not retry on a connection that was never reused, but the
+// server can close one before its first request (MaxConns eviction of an
+// unused pooled connection). doRPC replays a replayable route once in that
+// case, and never an unlisted one.
+func TestRPCReplaysOnceOnUnreusedConnection(t *testing.T) {
+	h := newReplayHarness(t)
+	const unlisted = "/v1/not-in-policy"
+	h.fault = func(path string, n int) faultAction {
+		// fault runs under h.mu, after h.attempts counted this request.
+		firstStat := path == "/v1/stat" && h.attempts[path] == 1
+		if n == 1 && (firstStat || path == unlisted) {
+			return faultRunThenDrop
+		}
+		return faultNone
+	}
+	ctx := context.Background()
+	if _, err := h.c.Stat(ctx, "/"); err != nil {
+		t.Fatalf("stat after its fresh connection closed: %v", err)
+	}
+	if n := h.attemptsFor("/v1/stat"); n != 2 {
+		t.Errorf("stat ran %d times, want 2 (dropped on a fresh connection, replayed once)", n)
+	}
+	h.c.http.CloseIdleConnections()
+	err := h.c.post(ctx, unlisted, struct{}{}, nil)
+	if err == nil || !strings.Contains(err.Error(), protocol.CodeControlChannelLost) {
+		t.Fatalf("post %s = %v, want %s", unlisted, err, protocol.CodeControlChannelLost)
+	}
+	if n := h.attemptsFor(unlisted); n != 1 {
+		t.Errorf("%s ran %d times, want 1 (no replay)", unlisted, n)
+	}
+}
+
+// doRPC replays at most once: a second close before the response is an
+// error, so a server that hangs up on every request cannot cause a loop.
+func TestRPCReplayOnUnreusedConnectionIsBounded(t *testing.T) {
+	h := newReplayHarness(t)
+	h.fault = func(path string, n int) faultAction {
+		if path == "/v1/stat" {
+			return faultRunThenDrop
+		}
+		return faultNone
+	}
+	_, err := h.c.Stat(context.Background(), "/")
+	if err == nil || !strings.Contains(err.Error(), protocol.CodeControlChannelLost) {
+		t.Fatalf("stat = %v, want %s", err, protocol.CodeControlChannelLost)
+	}
+	if n := h.attemptsFor("/v1/stat"); n != 2 {
+		t.Errorf("stat ran %d times, want 2 (one replay, then the error)", n)
+	}
+}
+
 // Streaming RPCs replay only before the first response byte. Once a record
 // has arrived, a cut stream is an error, never a silent restart.
 func TestStreamingRPCNotReplayedAfterFirstRecord(t *testing.T) {

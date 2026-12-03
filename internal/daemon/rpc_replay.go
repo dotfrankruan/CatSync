@@ -1,6 +1,14 @@
 package daemon
 
-import "net/http"
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptrace"
+	"sync/atomic"
+
+	"github.com/dotfrankruan/CatSync/internal/daemon/protocol"
+)
 
 // Replay policy for TCP control RPCs.
 //
@@ -23,6 +31,13 @@ import "net/http"
 // twice in a row, with the same body, leaves the same state and returns an
 // equivalent answer. Retries happen on a fresh connection right away, never
 // later.
+//
+// net/http never retries on a connection that has not completed a request
+// yet. Such a connection can still sit in the idle pool: when a request
+// dials but another connection frees up first, net/http pools the new
+// connection unused. The server evicts those too (server.admit), so doRPC
+// replays a replayable route once more when its connection was not reused
+// and closed before the first response byte.
 //
 // The marker is a zero-length Idempotency-Key header. net/http's
 // Request.isReplayable only checks that the key exists, and Header.Write
@@ -67,3 +82,57 @@ func markReplayable(req *http.Request, path string) {
 // idempotencyKeyHeader is the canonical header key net/http checks in
 // Request.isReplayable.
 const idempotencyKeyHeader = "Idempotency-Key"
+
+// doRPC sends one TCP control RPC with a JSON body and returns the response
+// or a coded error. On top of net/http's own retries it replays a
+// replayable route once when the last attempt got a connection that had
+// not been reused, and that connection failed before the first response
+// byte: the server closed it, for example by evicting an unused pooled
+// connection at MaxConns. A dial error, a cancelled context, or a response
+// that had started is never replayed here.
+func (c *Client) doRPC(ctx context.Context, path string, body []byte) (*http.Response, error) {
+	url := "http://" + c.dialAddr + path
+	for attempt := 0; ; attempt++ {
+		var tr rpcAttemptTrace
+		hreq, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, tr.clientTrace()), http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			return nil, protocol.NewError(protocol.CodeInternal, "build request: %v", err)
+		}
+		hreq.Header.Set("Content-Type", "application/json")
+		markReplayable(hreq, path)
+		resp, err := c.http.Do(hreq)
+		if err == nil {
+			return resp, nil
+		}
+		if attempt == 0 && ctx.Err() == nil && rpcReplayable(path) && tr.lostOnUnreusedConn() {
+			continue
+		}
+		return nil, protocol.NewError(protocol.CodeControlChannelLost, "rpc %s: %v", path, err)
+	}
+}
+
+// rpcAttemptTrace records, for one doRPC attempt, whether net/http handed
+// the request a connection, whether the last one was reused, and whether
+// any response byte arrived. The hooks run on transport goroutines.
+type rpcAttemptTrace struct {
+	gotConn   atomic.Bool
+	reused    atomic.Bool
+	firstByte atomic.Bool
+}
+
+func (t *rpcAttemptTrace) clientTrace() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			t.gotConn.Store(true)
+			t.reused.Store(info.Reused)
+		},
+		GotFirstResponseByte: func() { t.firstByte.Store(true) },
+	}
+}
+
+// lostOnUnreusedConn reports the case net/http does not retry: the request
+// went out on a connection that had not been reused and no response byte
+// arrived.
+func (t *rpcAttemptTrace) lostOnUnreusedConn() bool {
+	return t.gotConn.Load() && !t.reused.Load() && !t.firstByte.Load()
+}
