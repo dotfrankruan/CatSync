@@ -446,13 +446,16 @@ func TestCLIIPv6CommandShapes(t *testing.T) {
 	if got := ssh[len(ssh)-1].Args; !reflect.DeepEqual(got, wantExit) {
 		t.Errorf("last ssh argv = %v, want %v", got, wantExit)
 	}
+	// The session pool's BatchMode probe and background dials add
+	// -o BatchMode=yes after the multiplexing opt-out, which they keep.
 	wantSFTP := []string{"-6", "-p", "2222", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-T", "-s", "user@2001:db8::1", "sftp"}
+	wantBatchSFTP := []string{"-6", "-p", "2222", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "BatchMode=yes", "-T", "-s", "user@2001:db8::1", "sftp"}
 	wantAux := []string{"-6", "-p", "2222", "-o", "ControlMaster=no", "-o", "ControlPath=" + sock}
 	for _, inv := range ssh[2 : len(ssh)-1] {
 		joined := strings.Join(inv.Args, "\x00")
 		if strings.Contains(joined, "\x00-s\x00") {
-			if !reflect.DeepEqual(inv.Args, wantSFTP) {
-				t.Errorf("SFTP argv = %v, want %v", inv.Args, wantSFTP)
+			if !reflect.DeepEqual(inv.Args, wantSFTP) && !reflect.DeepEqual(inv.Args, wantBatchSFTP) {
+				t.Errorf("SFTP argv = %v, want %v or %v", inv.Args, wantSFTP, wantBatchSFTP)
 			}
 			continue
 		}

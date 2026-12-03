@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"sync"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -42,8 +43,16 @@ const DefaultChunkSize = 64 << 20 // 64 MiB
 type TransferOptions struct {
 	// SFTP is the session configuration.
 	SFTP SFTPConfig
-	// Streams is the number of SFTP sessions (1..MaxSFTPStreams).
+	// Streams is the number of SFTP sessions (1..MaxSFTPStreams) this file
+	// uses. Without Pool, a private pool of Streams sessions ramps up while
+	// the file copies; with Pool, the file leases up to Streams of the
+	// shared pool's sessions.
 	Streams int
+	// Pool, when set, is a shared session pool (see SessionPool): the file
+	// opens its own handles on the pool's clients instead of dialing
+	// private sessions, and the pool outlives the file. Its configuration
+	// must match SFTP.
+	Pool *SessionPool
 	// Workers is the number of copy workers; 0 means Streams. Workers
 	// beyond Streams simply wait for a free writer — bounded, no busy-wait.
 	Workers int
@@ -61,6 +70,16 @@ type TransferOptions struct {
 	// to the size and nanosecond mtime observed by the planner. Uploads and
 	// resume (which is bound by its checkpoint) ignore this field.
 	ExpectedRemote *RemoteIdentity
+
+	// started is when the transfer began, for first-write timing events.
+	started time.Time
+	// observeUsed, when set (tests only), receives the pool-wide indexes of
+	// the sessions whose handles carried data, once the copy has ended.
+	observeUsed func(sessions []int)
+	// observeLease, when set (tests only), receives the file's lease once
+	// the copy has ended, before the lease is released, so a test can read
+	// the sessions the pool assigned rather than those that carried data.
+	observeLease func(*Lease)
 }
 
 // RemoteIdentity is the immutable source identity used to prevent a fresh
@@ -71,6 +90,9 @@ type RemoteIdentity struct {
 }
 
 func (o *TransferOptions) normalize() error {
+	if o.SFTP.OnEvent != nil {
+		o.started = time.Now()
+	}
 	if o.Streams == 0 {
 		o.Streams = 1
 	}
@@ -201,19 +223,20 @@ func Transfer(ctx context.Context, sourceAbs, sourceRel, remoteFinal string, opt
 	if err := ckpt.Save(opts.CheckpointPath); err != nil {
 		return nil, fmt.Errorf("multistream: save initial checkpoint: %w", err)
 	}
-	err = opts.SFTP.WithClients(ctx, opts.Streams, func(clients []*sftp.Client) error {
+	err = opts.withLease(ctx, func(lease *Lease) error {
 		spec := RemoteTempSpec{FinalPath: remoteFinal, TempPath: tempPath, Size: size}
+		primary := lease.Primary()
 		// Capability probe before any remote write: without the hardlink
 		// extension we could never publish without clobbering, so fail
 		// here — the checkpoint stays for diagnosis and nothing remote is
 		// created.
-		if !supportsHardlink(clients[0]) {
+		if !supportsHardlink(primary) {
 			return ErrHardlinkUnsupported
 		}
-		if err := PrepareFreshTemp(clients[0], spec); err != nil {
+		if err := PrepareFreshTemp(primary, spec); err != nil {
 			return err
 		}
-		return copyAndPublish(ctx, sourceAbs, size, mtime, mode, chunks, ckpt, spec, &opts, clients)
+		return copyAndPublish(ctx, sourceAbs, size, mtime, mode, chunks, ckpt, spec, &opts, lease)
 	})
 	if err != nil {
 		return nil, err
@@ -262,13 +285,14 @@ func Resume(ctx context.Context, sourceAbs, sourceRel, checkpointPath, remoteFin
 	}
 	opts.CheckpointPath = checkpointPath
 	var result *TransferResult
-	err = opts.SFTP.WithClients(ctx, opts.Streams, func(clients []*sftp.Client) error {
+	err = opts.withLease(ctx, func(lease *Lease) error {
 		spec := RemoteTempSpec{FinalPath: remoteFinal, TempPath: ckpt.TempPath, Size: ckpt.Size}
+		primary := lease.Primary()
 		// Crash-window recovery: a previous run may have published the
 		// final via hardlink but crashed before the run state was recorded.
 		// If final and temp are provably the same object, the publish is
 		// already done.
-		published, err := ProbePublishState(ctx, opts.SFTP, clients[0], spec)
+		published, err := ProbePublishState(ctx, opts.SFTP, primary, spec)
 		if err != nil {
 			return err
 		}
@@ -276,7 +300,7 @@ func Resume(ctx context.Context, sourceAbs, sourceRel, checkpointPath, remoteFin
 			if len(ckpt.Completed) != len(chunks) {
 				return fmt.Errorf("multistream: final %s is published but the checkpoint is incomplete (%d/%d chunks) — refusing to trust the state", remoteFinal, len(ckpt.Completed), len(chunks))
 			}
-			fi, err := clients[0].Lstat(remoteFinal)
+			fi, err := primary.Lstat(remoteFinal)
 			if err != nil {
 				return fmt.Errorf("multistream: verify recovered final: %w", err)
 			}
@@ -286,10 +310,10 @@ func Resume(ctx context.Context, sourceAbs, sourceRel, checkpointPath, remoteFin
 			result = &TransferResult{Published: true, Recovered: true, TempPath: ckpt.TempPath, CheckpointPath: checkpointPath}
 			return nil
 		}
-		if !supportsHardlink(clients[0]) {
+		if !supportsHardlink(primary) {
 			return ErrHardlinkUnsupported
 		}
-		return copyAndPublish(ctx, sourceAbs, ckpt.Size, ckpt.ModTime, mode, chunks, ckpt, spec, &opts, clients)
+		return copyAndPublish(ctx, sourceAbs, ckpt.Size, ckpt.ModTime, mode, chunks, ckpt, spec, &opts, lease)
 	})
 	if err != nil {
 		return nil, err
@@ -300,8 +324,9 @@ func Resume(ctx context.Context, sourceAbs, sourceRel, checkpointPath, remoteFin
 	return &TransferResult{Published: true, TempPath: ckpt.TempPath, CheckpointPath: checkpointPath}, nil
 }
 
-// copyAndPublish runs the shared fresh/resume engine inside an established
-// session pool: resume-target validation, writer pool, chunked Copy with
+// copyAndPublish runs the shared fresh/resume engine on a session lease:
+// resume-target validation, writer pool (starting with the lease's primary
+// session; every other session joins as it is assigned), chunked Copy with
 // per-chunk remote durability + atomic checkpoint persistence, SyncAll,
 // CloseAll, final source re-check, temp metadata, and the no-clobber
 // publish with verification.
@@ -312,20 +337,35 @@ func Resume(ctx context.Context, sourceAbs, sourceRel, checkpointPath, remoteFin
 // save failure cancels the copy immediately and the unrecorded chunk is
 // re-copied on resume, so the checkpoint never claims work the server has
 // not durably persisted.
-func copyAndPublish(ctx context.Context, sourceAbs string, size uint64, mtime time.Time, mode os.FileMode, chunks []Chunk, ckpt *Checkpoint, spec RemoteTempSpec, opts *TransferOptions, clients []*sftp.Client) error {
-	pool, err := OpenRemoteWriterPool(spec, clients)
+//
+// Late handles do not change that ordering: a handle that joins mid-copy is
+// one more handle to the same server-side object, so the SyncAny barrier
+// covers bytes written through it exactly as it covers the initial ones.
+// Joining stops (and waits for an in-progress join) before SyncAll and
+// CloseAll, so both cover every handle that was added.
+func copyAndPublish(ctx context.Context, sourceAbs string, size uint64, mtime time.Time, mode os.FileMode, chunks []Chunk, ckpt *Checkpoint, spec RemoteTempSpec, opts *TransferOptions, lease *Lease) error {
+	primary := lease.Primary()
+	pool, err := openRemoteWriterPoolSessions(spec, []remoteOps{clientOps{primary}}, []int{lease.PrimaryIndex()})
 	if err != nil {
 		return err
 	}
+	stopJoin := lease.Follow(func(session int, c *sftp.Client) {
+		if err := pool.AddClient(c, session); err != nil && !errors.Is(err, ErrWriterPoolClosed) {
+			opts.SFTP.emit(opts.started, SessionEvent{Kind: EventHandleJoinFailed, Session: session, Err: err})
+		}
+	})
+	defer stopJoin()
 	src, err := os.Open(sourceAbs)
 	if err != nil {
+		stopJoin()
 		pool.CloseAll()
 		return fmt.Errorf("multistream: open source: %w", err)
 	}
+	firstChunk := opts.firstChunkHook()
 	copyErr := Copy(ctx, src, pool, size, chunks, CopyOptions{
 		Workers:    opts.Workers,
 		Completed:  ckpt.CompletedSet(),
-		OnProgress: opts.OnProgress,
+		OnProgress: opts.progressHook(),
 		OnComplete: func(chunk Chunk) error {
 			// Durability first: the chunk's bytes must be fsync'd on the
 			// server before the checkpoint may claim them.
@@ -341,6 +381,7 @@ func copyAndPublish(ctx context.Context, sourceAbs string, size uint64, mtime ti
 				// that is not durably recorded.
 				return err
 			}
+			firstChunk()
 			if opts.OnChunkComplete != nil {
 				opts.OnChunkComplete(len(ckpt.Completed), len(chunks))
 			}
@@ -348,6 +389,13 @@ func copyAndPublish(ctx context.Context, sourceAbs string, size uint64, mtime ti
 		},
 	})
 	src.Close()
+	stopJoin()
+	if opts.observeUsed != nil {
+		opts.observeUsed(pool.UsedSessions())
+	}
+	if opts.observeLease != nil {
+		opts.observeLease(lease)
+	}
 	if copyErr != nil {
 		pool.CloseAll()
 		return copyErr
@@ -365,10 +413,10 @@ func copyAndPublish(ctx context.Context, sourceAbs string, size uint64, mtime ti
 	}
 	// Metadata on the still-unpublished temp: permission bits and the exact
 	// nanosecond mtime. Metadata failure prevents the publish.
-	if err := SetRemoteMeta(ctx, opts.SFTP, clients[0], spec.TempPath, mode, mtime); err != nil {
+	if err := SetRemoteMeta(ctx, opts.SFTP, primary, spec.TempPath, mode, mtime); err != nil {
 		return err
 	}
-	if err := PublishFinal(ctx, opts.SFTP, clients[0], spec, mtime); err != nil {
+	if err := PublishFinal(ctx, opts.SFTP, primary, spec, mtime); err != nil {
 		return err
 	}
 	return nil
@@ -394,4 +442,37 @@ func validateFinalPath(finalPath string) error {
 		return fmt.Errorf("%w: final path must not be the root", ErrInvalidRemoteTemp)
 	}
 	return nil
+}
+
+// progressHook wraps OnProgress with the first-write timing event. Without
+// an event hook it returns OnProgress unchanged, so disabled timing adds no
+// per-write work.
+func (o *TransferOptions) progressHook() func(uint64) {
+	if o.SFTP.OnEvent == nil {
+		return o.OnProgress
+	}
+	var once sync.Once
+	next := o.OnProgress
+	return func(n uint64) {
+		once.Do(func() {
+			o.SFTP.emit(o.started, SessionEvent{Kind: EventFirstWrite, Session: -1})
+		})
+		if next != nil {
+			next(n)
+		}
+	}
+}
+
+// firstChunkHook returns a function that reports the first durably
+// checkpointed chunk once; a no-op without an event hook.
+func (o *TransferOptions) firstChunkHook() func() {
+	if o.SFTP.OnEvent == nil {
+		return func() {}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			o.SFTP.emit(o.started, SessionEvent{Kind: EventFirstChunkWritten, Session: -1})
+		})
+	}
 }

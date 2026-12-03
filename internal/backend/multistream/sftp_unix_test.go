@@ -37,6 +37,19 @@ const (
 	envFailNth    = "CATSYNC_TEST_SFTP_FAILNTH"    // the Nth invocation exits 42
 	envRealServer = "CATSYNC_TEST_SFTP_REALSERVER" // run the real sftp-server
 	envNoExt      = "CATSYNC_TEST_SFTP_NOEXT"      // advertise no SFTP extensions
+
+	// The knobs below count only SFTP subsystem invocations (never remote
+	// commands), in the record directory's "sftp-count" file, in start
+	// order (updates are serialized by the record lock, because a pool can
+	// start several sessions at once).
+	envFailFrom    = "CATSYNC_TEST_SFTP_FAILFROM"      // the Nth and later sftp sessions exit 42
+	envGateFrom    = "CATSYNC_TEST_SFTP_GATE_FROM"     // the Nth and later sftp sessions wait for envGate
+	envGate        = "CATSYNC_TEST_SFTP_GATE"          // path whose existence opens the gate
+	envRejectBatch = "CATSYNC_TEST_SFTP_REJECT_BATCH"  // BatchMode dials fail like a password-only login
+	envDieAfter    = "CATSYNC_TEST_SFTP_DIE_AFTER"     // real server dies after N client bytes
+	envDialDelayMS = "CATSYNC_TEST_SFTP_DIAL_DELAY_MS" // every sftp session waits this long before serving (login cost)
+	envRateBps     = "CATSYNC_TEST_SFTP_RATE_BPS"      // real server: client->server bytes per second per session
+	envHangBatch   = "CATSYNC_TEST_SFTP_HANG_BATCH"    // BatchMode dials never finish (a key waiting for a touch)
 )
 
 // sftpServerBin is the real OpenSSH sftp-server used by the fake-ssh helper
@@ -224,15 +237,21 @@ func parseEpochNanos(s string) (time.Time, error) {
 // in-memory SFTP server on stdin/stdout.
 func runFakeSSH() int {
 	if dir := os.Getenv(envRecord); dir != "" {
-		_ = os.WriteFile(filepath.Join(dir, "argv"), []byte(strings.Join(os.Args[1:], "\x00")), 0o600)
-		_ = os.WriteFile(filepath.Join(dir, "pid"), []byte(fmt.Sprint(os.Getpid())), 0o600)
-		// Append to the per-pool pid log; sessions start sequentially, so
-		// appends never race.
-		f, err := os.OpenFile(filepath.Join(dir, "pids"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
-		if err == nil {
-			fmt.Fprintln(f, os.Getpid())
-			f.Close()
-		}
+		// A pool may start several sessions at once: the record lock
+		// keeps the logs whole and in start order.
+		withRecordLock(dir, func() {
+			_ = os.WriteFile(filepath.Join(dir, "argv"), []byte(strings.Join(os.Args[1:], "\x00")), 0o600)
+			if af, err := os.OpenFile(filepath.Join(dir, "argvs"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err == nil {
+				fmt.Fprintln(af, strings.Join(os.Args[1:], "\x00"))
+				af.Close()
+			}
+			_ = os.WriteFile(filepath.Join(dir, "pid"), []byte(fmt.Sprint(os.Getpid())), 0o600)
+			f, err := os.OpenFile(filepath.Join(dir, "pids"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+			if err == nil {
+				fmt.Fprintln(f, os.Getpid())
+				f.Close()
+			}
+		})
 	}
 	if name := os.Getenv(envEchoEnv); name != "" {
 		fmt.Fprintln(os.Stderr, os.Getenv(name))
@@ -245,19 +264,13 @@ func runFakeSSH() int {
 		return n
 	}
 	if nth := os.Getenv(envFailNth); nth != "" {
-		// Sequential startups make the counter file race-free.
 		dir := os.Getenv(envRecord)
 		var n, count int
 		if _, err := fmt.Sscanf(nth, "%d", &n); err != nil {
 			n = 0
 		}
 		if dir != "" {
-			path := filepath.Join(dir, "count")
-			if data, err := os.ReadFile(path); err == nil {
-				fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &count)
-			}
-			count++
-			_ = os.WriteFile(path, []byte(fmt.Sprint(count)), 0o600)
+			count = bumpCounter(dir, "count")
 		}
 		if n > 0 && count == n {
 			return 42
@@ -265,6 +278,50 @@ func runFakeSSH() int {
 	}
 	if isCommandArgv(os.Args[1:]) {
 		return runRemoteCommand(os.Args[1:])
+	}
+	if os.Getenv(envRejectBatch) != "" && strings.Contains(strings.Join(os.Args[1:], " "), "BatchMode=yes") {
+		fmt.Fprintln(os.Stderr, "alice@example.com: Permission denied (publickey,password).")
+		return 255
+	}
+	if code, ok := sftpCountKnobs(); ok {
+		return code
+	}
+	if os.Getenv(envHangBatch) != "" && strings.Contains(strings.Join(os.Args[1:], " "), "BatchMode=yes") {
+		// Like OpenSSH under BatchMode with a key that needs a touch:
+		// silent, until someone touches it (never) or the dial is killed.
+		// Sleep rather than select {}: with no other goroutine and no
+		// timer, the runtime may report "all goroutines are asleep -
+		// deadlock!" and exit 2 at once, as it does on macOS.
+		for {
+			time.Sleep(time.Hour)
+		}
+	}
+	if ms := envInt(envDialDelayMS); ms > 0 {
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+	}
+	if rate := envInt(envRateBps); rate > 0 && os.Getenv(envRealServer) != "" && realServerAvailable() {
+		return serveThrottled(int64(rate))
+	}
+	if limit := envInt(envDieAfter); limit > 0 && os.Getenv(envRealServer) != "" && realServerAvailable() {
+		cmd := exec.Command(sftpServerBin())
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			return 2
+		}
+		if err := cmd.Start(); err != nil {
+			return 2
+		}
+		if _, err := io.CopyN(stdin, os.Stdin, int64(limit)); err != nil {
+			_ = stdin.Close()
+			_ = cmd.Wait()
+			return 0
+		}
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		fmt.Fprintln(os.Stderr, "fake ssh: session died")
+		return 255
 	}
 	if os.Getenv(envRealServer) != "" && realServerAvailable() {
 		// The real server inherits our stdio exactly; no copying, no shell.
@@ -285,6 +342,109 @@ func runFakeSSH() int {
 	srv := sftp.NewRequestServer(stdioConn{os.Stdin, os.Stdout}, sftp.InMemHandler())
 	_ = srv.Serve()
 	return 0
+}
+
+// serveThrottled runs the real server behind a client->server copy limited
+// to rate bytes per second: one slow network path per session.
+func serveThrottled(rate int64) int {
+	cmd := exec.Command(sftpServerBin())
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return 2
+	}
+	if err := cmd.Start(); err != nil {
+		return 2
+	}
+	start := time.Now()
+	var sent int64
+	buf := make([]byte, 16<<10)
+	for {
+		n, rerr := os.Stdin.Read(buf)
+		if n > 0 {
+			if _, werr := stdin.Write(buf[:n]); werr != nil {
+				break
+			}
+			sent += int64(n)
+			if ahead := time.Duration(sent*int64(time.Second)/rate) - time.Since(start); ahead > 0 {
+				time.Sleep(ahead)
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	_ = stdin.Close()
+	if err := cmd.Wait(); err != nil {
+		return 2
+	}
+	return 0
+}
+
+// withRecordLock runs fn holding an exclusive flock on dir/lock, so fake-ssh
+// processes that a pool starts at the same time update the record files one
+// at a time.
+func withRecordLock(dir string, fn func()) {
+	f, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		fn()
+		return
+	}
+	defer f.Close()
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	fn()
+}
+
+// bumpCounter increments the counter in dir/name under the record lock and
+// returns its new value (1 for the first invocation).
+func bumpCounter(dir, name string) int {
+	count := 0
+	withRecordLock(dir, func() {
+		path := filepath.Join(dir, name)
+		if data, err := os.ReadFile(path); err == nil {
+			fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &count)
+		}
+		count++
+		_ = os.WriteFile(path, []byte(fmt.Sprint(count)), 0o600)
+	})
+	return count
+}
+
+func envInt(name string) int {
+	var n int
+	if v := os.Getenv(name); v != "" {
+		if _, err := fmt.Sscanf(v, "%d", &n); err != nil {
+			return 0
+		}
+	}
+	return n
+}
+
+// sftpCountKnobs applies the sftp-session-count knobs. It reports an exit
+// code when this session must fail.
+func sftpCountKnobs() (int, bool) {
+	from, gateFrom := envInt(envFailFrom), envInt(envGateFrom)
+	dir := os.Getenv(envRecord)
+	if (from <= 0 && gateFrom <= 0) || dir == "" {
+		return 0, false
+	}
+	count := bumpCounter(dir, "sftp-count")
+	if from > 0 && count >= from {
+		fmt.Fprintln(os.Stderr, "fake ssh: no more sessions")
+		return 42, true
+	}
+	if gateFrom > 0 && count >= gateFrom {
+		gate := os.Getenv(envGate)
+		for {
+			if _, err := os.Stat(gate); err == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	return 0, false
 }
 
 // helperProgram returns the fake-ssh program: a copy of this package's test

@@ -1067,3 +1067,89 @@ func TestDaemonPublishNoClobberCrashWindows(t *testing.T) {
 		})
 	}
 }
+
+// TestDaemonDialConcurrency: over TCP a pool uses at most half of the
+// server's pending-handshake slots (never more than the default bound);
+// QUIC streams need no handshake slot.
+func TestDaemonDialConcurrency(t *testing.T) {
+	def := multistream.DefaultDialConcurrency
+	for _, tc := range []struct {
+		transport string
+		pending   int
+		want      int
+	}{
+		{"tcp", 64, def}, {"tcp", 8, def}, {"tcp", 6, 3}, {"tcp", 4, 2},
+		{"tcp", 3, 1}, {"tcp", 2, 1}, {"tcp", 1, 1}, {"tcp", 0, def},
+		{"quic", 1, def}, {"quic", 64, def},
+	} {
+		got := daemonDialConcurrency(protocol.Limits{MaxPendingHandshake: tc.pending}, tc.transport)
+		if got != tc.want {
+			t.Errorf("%s with MaxPendingHandshake %d: %d concurrent dials, want %d", tc.transport, tc.pending, got, tc.want)
+		}
+	}
+}
+
+// TestDaemonPoolDialsWithinPendingHandshakeLimit: a real catsyncd that
+// allows only 2 concurrent TLS handshakes (and rejects any more at once)
+// serves a 2 files × 4 streams stage. The pool bounds its concurrent dials
+// by that limit, so no dial is rejected and no ramp is cut short, and the
+// recorded dial intervals never overlap more than the bound allows.
+func TestDaemonPoolDialsWithinPendingHandshakeLimit(t *testing.T) {
+	sftpPath := daemon.ResolveSFTPPath("")
+	if sftpPath == "" {
+		t.Skip("sftp-server is not installed")
+	}
+	tr := &inProcDaemonTransport{t: t, sftpPath: sftpPath, limits: protocol.Limits{MaxSFTPConns: 8, MaxExecConns: 8, MaxControlConns: 8, MaxPendingHandshake: 2, MaxConns: 64}}
+	installDaemonTransport(t, tr)
+	timing := filepath.Join(t.TempDir(), "timing.jsonl")
+	t.Setenv("CATSYNC_BENCH_TIMING", timing)
+	local := t.TempDir()
+	remote := filepath.Join(t.TempDir(), "remote")
+	for _, name := range []string{"a.bin", "b.bin"} {
+		writeDaemonFile(t, filepath.Join(local, name), 2<<20, time.Unix(1_700_100_000, 0))
+	}
+	var stderr bytes.Buffer
+	cfg := daemonTestConfig(t, target.LocalToRemote, local, remote, state.BackendMSCP, 2, 4)
+	cfg.Stderr = &stderr
+	run, err := Sync(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Sync: %v (stderr %q)", err, stderr.String())
+	}
+	if run.Status != state.StatusCompleted {
+		t.Fatalf("run = %s (%q)", run.Status, run.Error)
+	}
+	for _, name := range []string{"a.bin", "b.bin"} {
+		requireFileEqual(t, filepath.Join(local, name), filepath.Join(remote, name))
+	}
+	if strings.Contains(stderr.String(), "SFTP session") {
+		t.Errorf("stderr reports a session problem: %q", stderr.String())
+	}
+	data, err := os.ReadFile(timing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Events are appended in emission order: a dial's start precedes its
+	// end, and the next dial's start follows the reservation that the
+	// previous one's end released.
+	limit := daemonDialConcurrency(protocol.Limits{MaxPendingHandshake: 2}, "tcp")
+	inFlight, peak, starts := 0, 0, 0
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		switch {
+		case strings.Contains(line, "_dial_failed\""):
+			t.Errorf("dial failed: %s", line)
+			inFlight--
+		case strings.Contains(line, "_dial_start\""):
+			starts++
+			inFlight++
+			peak = max(peak, inFlight)
+		case strings.Contains(line, "_sftp_session_") && strings.Contains(line, "_ready\""):
+			inFlight--
+		}
+	}
+	if starts < 2 {
+		t.Fatalf("recorded %d dials, want the pool's sessions (timing %s)", starts, data)
+	}
+	if peak > limit {
+		t.Errorf("%d dials in flight at once, want at most %d", peak, limit)
+	}
+}

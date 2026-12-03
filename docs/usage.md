@@ -141,7 +141,7 @@ Completions list commands and flags, generated from the real flag set.
 | `--verify` | `auto` | `auto`, `none`, `size`, or `sha256`. |
 | `--dry-run` | off | Transfer nothing; `sync` also previews deletions. |
 | `--jobs N` | 4 | Concurrent files/batches; capped at 64. |
-| `--streams N` | 4 | SFTP sessions per large file; capped at 64. |
+| `--streams N` | 4 | SFTP sessions per large file (from a shared pool); capped at 64. |
 | `--large-threshold SIZE` | `512MiB` | Size at or above which a file is “large”. |
 | `--port N` | ssh config | Explicit SSH port; persisted for resume. |
 | `--ipv6` | off | Restrict SSH/SFTP/rsync to IPv6. |
@@ -157,8 +157,72 @@ Options can appear before, between, or after operands. `--` ends option parsing.
 Raw `--delete` is rejected; choose `copy` or `sync` explicitly.
 
 **Parallelism.** `--jobs` bounds concurrent files/batches; `--streams` bounds
-SFTP sessions for one large file. Both default to 4 and are capped at 64. An
-estimated peak above 64 connections prints one warning but is not refused.
+SFTP sessions for one large file. Both default to 4 and are capped at 64.
+
+The native stage dials its SFTP sessions once and shares them across files:
+at most `min(large files, --jobs) × --streams` sessions, capped at 64. A plan
+that asks for more (for example `--jobs 8 --streams 16`) prints one warning
+naming the cap and proceeds. Each file gets up to `--streams` sessions of its
+own; files share a session only when the files running at once ask for more
+sessions than the pool has. Copying starts after the first session (plus one
+BatchMode check, below) is up; the remaining sessions are added to running
+files while data flows, so a small file may finish before all of them exist.
+
+**Passwords, passphrases, PINs, and security keys.** For the SFTP sessions of
+a native stage, CatSync guarantees:
+
+- The first session is opened exactly like a normal `ssh` and may prompt. It
+  alone answers the server capability check, so a stage that falls back to
+  rsync costs one SFTP login.
+- Before the first file starts, a second session is opened with
+  `-o BatchMode=yes`. If it logs in (agent, unencrypted key, certificate, or
+  a `ControlMaster` of your own from `ssh_config`), the other sessions are opened in the background with
+  BatchMode while files copy; ssh then fails instead of asking for a password,
+  passphrase, or host-key confirmation. Up to 4 of these background logins
+  run at the same time (below sshd's default `MaxStartups` of 10
+  unauthenticated connections). The daemon transport, which never prompts,
+  also opens up to 4 at once; over TCP at most half of catsyncd's
+  `--max-pending-handshakes`, because the server closes a connection that
+  finds every handshake slot taken. If the check fails, or has not finished
+  after 5 seconds plus twice the first login's time, CatSync prints a note
+  and opens all remaining sessions up front, one at a time, before any file
+  starts. ssh may prompt for each of them.
+- A login that may prompt never runs at the same time as another SFTP login
+  of the stage: the first session, the BatchMode check, and every up-front
+  session are opened one at a time. Only BatchMode logins, which cannot
+  prompt, run concurrently.
+
+Not covered by that guarantee:
+
+- Short per-file ssh commands: setting the exact mtime of an upload
+  (`touch`) and the file identity checks (`test -ef`, `find`) start one `ssh`
+  for each file, concurrently across `--jobs`, without BatchMode. With
+  `--ssh-mux auto` they run through CatSync's private master (see
+  [SSH connection sharing](#ssh-connection-sharing)), which authenticated
+  once before the transfer, so they make no login and cannot prompt. They
+  log in on their own, and can each prompt while progress is drawn, when
+  there is no master: `--ssh-mux off`, Windows, a master that failed to
+  start, or one that stopped or refused sessions during the run. Use an
+  agent to avoid that.
+- Security keys (FIDO). Under BatchMode OpenSSH still waits for a touch, and
+  it never prints "Confirm user presence" for CatSync's sessions in any mode,
+  because their stderr is not a terminal (with a display it shows
+  ssh-askpass instead). The deadline above bounds that silent wait. A key
+  that requires a PIN and is loaded from a file (not an agent) can still ask
+  for the PIN on the terminal under BatchMode.
+
+With a key that needs a touch for every login, use a `ControlMaster` of your
+own (a `ControlPath` in `ssh_config`; every data stream then shares its one
+connection), or run with `--jobs 1 --streams 1`: every native stage then
+holds exactly one SFTP session, so there is no BatchMode check and no
+background login (the per-file commands above use CatSync's master, or log
+in separately when there is none). `--streams 1` alone is not
+enough when `--jobs` is above 1, because small-file and download stages open
+one session per concurrent file.
+
+A password-only account sees one failed BatchMode login in the server log
+for each native stage that copies files, and again for each
+`--on-auth-failure retry` attempt.
 
 ### SSH connection sharing
 
@@ -275,7 +339,7 @@ master that outlives the session.
 
 | Mode | Selection | Data path | SSH after handoff |
 | --- | --- | --- | --- |
-| SSH | default | one SSH/SFTP connection per stream; short commands share one master | N/A |
+| SSH | default | one SSH/SFTP connection per stream, shared across files; short commands share one master | N/A |
 | Daemon direct TCP | `--transport daemon` | pinned mTLS TCP | Can exit |
 | Daemon direct QUIC | `... --daemon-transport quic` | pinned QUIC TLS 1.3 | Can exit; experimental |
 | Daemon SSH-forward | `... --daemon-bootstrap ssh-forward` | mTLS inside SSH tunnel | Required |
@@ -417,7 +481,9 @@ bypasses SSH authentication.
 | Symptom | Fix |
 | --- | --- |
 | `Permission denied` after a while | Expired credentials. Re-authenticate and resume, or use `--on-auth-failure retry`. |
-| `--jobs`/`--streams` seem ignored | `--streams` parallelizes one file; `--jobs` parallelizes files. Both cap at 64. |
+| `--jobs`/`--streams` seem ignored | `--streams` parallelizes one file; `--jobs` parallelizes files. Both cap at 64, and the native stage shares at most 64 SFTP sessions in total. Small files can finish before every session is up. |
+| `could not add SFTP session N ... continuing with fewer sessions` | A later session failed (server `MaxStartups`/`MaxSessions`, a BatchMode login was refused, or it timed out waiting, for example for a security-key touch). The transfer continues on the sessions it has. |
+| `ssh could not log in without input ...; opening the other N SFTP session(s) now` | The BatchMode check failed, so the remaining sessions are opened before any file starts; answer each prompt. Use an agent or a `ControlMaster` of your own to skip them. |
 | Large file planned for rsync | Native multistream handles new files only. Existing/unknown destinations use rsync. |
 | `rsync: unrecognized option '--acls'` on macOS | System rsync is openrsync. Install GNU rsync and put it first in `PATH`. |
 | `sync` refuses to delete | Reconciliation only starts after every transfer stage succeeds. |

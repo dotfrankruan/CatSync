@@ -1,20 +1,23 @@
 package daemon
 
 import (
-	"encoding/json"
+	"io"
 	"os"
-	"sync"
 	"time"
+
+	"github.com/dotfrankruan/CatSync/internal/benchtiming"
 )
 
 // timingRecorder is an opt-in, benchmark-only diagnostic. Setting
 // CATSYNC_BENCH_TIMING to a path appends one JSON event per bootstrap phase.
 // It carries no identities, paths, or payload data and is disabled by
-// default.
+// default. The SFTP session pools write their events to the same file from
+// other goroutines; every line goes through benchtiming.AppendLine (one
+// write call per line, under one process-wide mutex, on an O_APPEND
+// descriptor), so lines from both never interleave.
 type timingRecorder struct {
-	mu   sync.Mutex
-	file *os.File
-	enc  *json.Encoder
+	file *os.File  // nil when w is not a file (tests)
+	w    io.Writer // where lines go; file when it is set
 }
 
 // timingEvent is one JSONL record. The schema is additive: phase events
@@ -46,31 +49,18 @@ const (
 )
 
 func newTimingRecorder() *timingRecorder {
-	path := os.Getenv("CATSYNC_BENCH_TIMING")
-	if path == "" {
+	f := benchtiming.OpenFile()
+	if f == nil {
 		return nil
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return nil
-	}
-	// O_CREATE honors the mode only for new files; tighten pre-existing ones.
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		return nil
-	}
-	return &timingRecorder{file: f, enc: json.NewEncoder(f)}
+	return &timingRecorder{file: f, w: f}
 }
-
-var timingStart = time.Now()
 
 func (r *timingRecorder) event(name string) {
 	if r == nil {
 		return
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	_ = r.enc.Encode(timingEvent{Event: name, UnixNano: time.Now().UnixNano(), ElapsedMS: time.Since(timingStart).Milliseconds()})
+	_ = benchtiming.AppendLine(r.w, timingEvent{Event: name, UnixNano: time.Now().UnixNano(), ElapsedMS: benchtiming.Elapsed().Milliseconds()})
 }
 
 // dataDial records one data connection (TCP) or data stream (QUIC) setup:
@@ -84,13 +74,11 @@ func (r *timingRecorder) dataDial(transport, channel string, d time.Duration, re
 	}
 	us := d.Microseconds()
 	ev := timingEvent{
-		Event: timingDataDial, UnixNano: time.Now().UnixNano(), ElapsedMS: time.Since(timingStart).Milliseconds(),
+		Event: timingDataDial, UnixNano: time.Now().UnixNano(), ElapsedMS: benchtiming.Elapsed().Milliseconds(),
 		Transport: transport, Channel: channel, DurationUS: &us, Resumed: &resumed,
 	}
 	if err != nil {
 		ev.Error, ev.Reason = dialFailureClass(err)
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	_ = r.enc.Encode(ev)
+	_ = benchtiming.AppendLine(r.w, ev)
 }

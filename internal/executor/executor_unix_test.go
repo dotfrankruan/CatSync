@@ -108,6 +108,27 @@ func (h *harness) nativeEnv(extra ...string) []string {
 		append([]string{mockexec.EnvRecordDir + "=" + dir, mockexec.EnvSSHNative + "=1"}, extra...)...)
 }
 
+// hasBatchMode reports whether an ssh argv carries -o BatchMode=yes.
+func hasBatchMode(args []string) bool {
+	for i, a := range args {
+		if a == "-o" && i+1 < len(args) && args[i+1] == "BatchMode=yes" {
+			return true
+		}
+	}
+	return false
+}
+
+// countBatchMode counts invocations whose argv carries -o BatchMode=yes.
+func countBatchMode(invs []mockexec.Invocation) int {
+	n := 0
+	for _, inv := range invs {
+		if hasBatchMode(inv.Args) {
+			n++
+		}
+	}
+	return n
+}
+
 // sftpSessionInvocations counts mock-ssh invocations that requested the
 // sftp subsystem (argv contains "-s" then "sftp").
 func sftpSessionInvocations(invs []mockexec.Invocation) []mockexec.Invocation {
@@ -1100,15 +1121,17 @@ func TestResumeReusesCheckpoint(t *testing.T) {
 	// not reconcile anything.
 	h.writeScript("ssh", "match=if [ -d\nexit=42\n")
 
-	// Session #1 is the hardlink probe; session #2 (first transfer
-	// session) fails. The checkpoint exists with no completed chunk and
-	// the temp may or may not exist yet.
+	// The stage's shared pool gets exactly one session (every later dial
+	// fails, which only degrades the pool), and that session dies after
+	// 256 KiB of client traffic: mid-transfer, after the temp exists and
+	// part of the data is written. The file fails like it did with a
+	// private session; the checkpoint survives for the resume.
 	cfg := h.configNative()
 	cfg.Verify = state.VerifyNone
-	cfg.Env = h.nativeEnv("MOCKEXEC_SFTP_FAILNTH=2")
+	cfg.Env = h.nativeEnv(mockexec.EnvSFTPFailFrom+"=2", mockexec.EnvSFTPDieAfter+"=262144")
 	run, err := Sync(context.Background(), cfg)
 	if err == nil {
-		t.Fatal("Sync with a failing SFTP session = nil, want error")
+		t.Fatal("Sync with a dying SFTP session = nil, want error")
 	}
 	task := run.Tasks[0]
 	if task.Status != state.StatusFailed || task.Checkpoint == "" {
@@ -1173,16 +1196,26 @@ func TestResumeWithoutCheckpointRestartsFresh(t *testing.T) {
 	// The destination stays empty: resume must restart the transfer.
 	h.writeScript("ssh", "match=if [ -d\nexit=42\n")
 
+	// The pool's only session serves the hardlink probe (answered from
+	// the handshake) and dies on the file's first request, before the temp
+	// is created; no further session can be dialed.
 	cfg := h.configNative()
 	cfg.Verify = state.VerifyNone
-	cfg.Env = h.nativeEnv("MOCKEXEC_SFTP_FAILNTH=2")
+	cfg.Env = h.nativeEnv(mockexec.EnvSFTPFailFrom+"=2", mockexec.EnvSFTPDieAfter+"=12")
 	run, err := Sync(context.Background(), cfg)
 	if err == nil {
-		t.Fatal("Sync with a failing SFTP session = nil, want error")
+		t.Fatal("Sync with a dying SFTP session = nil, want error")
 	}
 	ckpt := run.Tasks[0].Checkpoint
 	if ckpt == "" {
-		t.Fatal("no checkpoint recorded")
+		t.Fatalf("no checkpoint recorded (run error: %v)", err)
+	}
+	if entries, err := os.ReadDir(h.remoteDir); err == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".catsync-tmp-") {
+				t.Fatalf("temp %s exists; the session must die before creating it", e.Name())
+			}
+		}
 	}
 
 	cfg2 := h.configNative()
@@ -3064,10 +3097,12 @@ func TestNativeHardlinkUnsupportedAutoFallback(t *testing.T) {
 	if got := stdinPaths(t, rs[0]); len(got) != 1 || got[0] != "big.bin" {
 		t.Errorf("rsync stdin = %v, want [big.bin]", got)
 	}
-	// Only the probe session ran; no transfer sessions.
+	// Only the stage pool's first session ran (it answered the probe);
+	// routing needs nothing else, so neither the BatchMode auth check nor
+	// any transfer session was dialed.
 	sessions := sftpSessionInvocations(h.invocations())
-	if len(sessions) > 1 {
-		t.Errorf("sftp sessions = %d, want at most the probe", len(sessions))
+	if len(sessions) != 1 {
+		t.Errorf("sftp sessions = %d, want exactly the pool's first session", len(sessions))
 	}
 	entries, derr := os.ReadDir(h.remoteDir)
 	if derr != nil {
@@ -3648,8 +3683,9 @@ func TestConnectionPeak(t *testing.T) {
 	}{
 		{"single large file 32 streams", 1, 0, 0, 4, 32, 32},
 		{"two large files 32 streams", 2, 0, 0, 4, 32, 64},
-		{"three large files 32 streams", 3, 0, 0, 4, 32, 96},
-		{"wide tree 16x16", 100, 0, 0, 16, 16, 256},
+		// The native stage shares one pool capped at MaxSFTPStreams.
+		{"three large files 32 streams", 3, 0, 0, 4, 32, 64},
+		{"wide tree 16x16", 100, 0, 0, 16, 16, 64},
 		{"large bounded by jobs", 10, 0, 0, 2, 8, 16},
 		{"small-file only", 0, 100, 0, 8, 64, 8},
 		{"small-only uses jobs", 0, 3, 0, 8, 64, 3},
@@ -3666,7 +3702,11 @@ func TestConnectionPeak(t *testing.T) {
 }
 
 // TestSyncSingleFileHighStreams: one file can use more streams than --jobs
-// (only one job ever runs), and those sessions are really opened.
+// (only one job ever runs): the stage pool is sized for 32 sessions, all 32
+// are dialed (the first interactively, the other 31 with BatchMode so they
+// can never prompt), and all 32 carry data for the file. The mock server
+// holds reads until the file has opened 32 handles, so the copy cannot
+// finish before the ramp does and the counts are exact.
 func TestSyncSingleFileHighStreams(t *testing.T) {
 	if !mockexec.SFTPServerAvailable() {
 		t.Skip("real sftp-server is unavailable")
@@ -3674,7 +3714,8 @@ func TestSyncSingleFileHighStreams(t *testing.T) {
 	h := newHarness(t)
 	const name = "many-streams.bin"
 	remote := filepath.Join(h.remoteDir, name)
-	want := bytes.Repeat([]byte("streams-"), 4096)
+	// 32 reads of the copy buffer (256 KiB): one per session, in turn.
+	want := bytes.Repeat([]byte("streams-"), 32<<15)
 	if err := os.WriteFile(remote, want, 0o640); err != nil {
 		t.Fatal(err)
 	}
@@ -3698,10 +3739,16 @@ func TestSyncSingleFileHighStreams(t *testing.T) {
 	cfg.Verify = state.VerifyNone
 	cfg.Jobs = 4
 	cfg.Streams = 32
+	cfg.Env = h.nativeEnv(mockexec.EnvSFTPHoldData + "=32")
+	var stdout bytes.Buffer
+	cfg.Stdout = &stdout
 
 	run, err := Sync(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("Sync with 32 streams: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "sharing 32 SFTP session(s)") {
+		t.Errorf("stdout = %q, want the stage pool sized for 32 sessions", stdout.String())
 	}
 	if run.Status != state.StatusCompleted {
 		t.Fatalf("run = %s (%q)", run.Status, run.Error)
@@ -3713,13 +3760,23 @@ func TestSyncSingleFileHighStreams(t *testing.T) {
 	if !bytes.Equal(got, want) {
 		t.Error("content mismatch")
 	}
-	if sessions := len(sftpSessionInvocations(h.invocations())); sessions != 32 {
-		t.Errorf("sftp sessions = %d, want 32 (one per --streams)", sessions)
+	sessions := sftpSessionInvocations(h.invocations())
+	if len(sessions) != 32 {
+		t.Fatalf("sftp sessions = %d, want 32 (one per --streams)", len(sessions))
+	}
+	// The invocation log is written as each mock exits, so count rather
+	// than rely on order: only the first session may prompt.
+	if batch := countBatchMode(sessions); batch != 31 {
+		t.Errorf("BatchMode sftp sessions = %d, want 31 (every session after the first)", batch)
+	}
+	if used := h.sftpDataSessions(); used != 32 {
+		t.Errorf("sessions that carried data = %d, want all 32", used)
 	}
 }
 
-// TestSyncWideLargeTreeWarnsButProceeds: a plan that can hold more than the
-// guidance number of connections is not refused; it warns and proceeds.
+// TestSyncWideLargeTreeWarnsButProceeds: a plan that asks for more than the
+// guidance number of connections is not refused; it warns (naming the shared
+// pool cap the native stage really holds) and proceeds.
 func TestSyncWideLargeTreeWarnsButProceeds(t *testing.T) {
 	h := newHarness(t)
 	for i := 0; i < 8; i++ {
@@ -3743,6 +3800,9 @@ func TestSyncWideLargeTreeWarnsButProceeds(t *testing.T) {
 	if !strings.Contains(stderr.String(), "concurrent SSH connections") {
 		t.Errorf("stderr = %q, want an advisory connection-count warning", stderr.String())
 	}
+	if !strings.Contains(stderr.String(), "shares at most 64 SFTP sessions") {
+		t.Errorf("stderr = %q, want the shared pool cap in the warning", stderr.String())
+	}
 }
 
 // TestResumeOverridesConcurrency: a resume may change --jobs/--streams
@@ -3755,7 +3815,8 @@ func TestResumeOverridesConcurrency(t *testing.T) {
 	h := newHarness(t)
 	const name = "resume-streams.bin"
 	remote := filepath.Join(h.remoteDir, name)
-	want := bytes.Repeat([]byte("override-"), 2048)
+	// 16 reads of the copy buffer (256 KiB): one per session.
+	want := bytes.Repeat([]byte("override"), 16<<15)
 	if err := os.WriteFile(remote, want, 0o640); err != nil {
 		t.Fatal(err)
 	}
@@ -3807,18 +3868,28 @@ func TestResumeOverridesConcurrency(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var stdout bytes.Buffer
 	_, err = Resume(context.Background(), Config{
 		StateDir: h.stateDir,
 		Programs: h.config().Programs,
-		Env:      h.nativeEnv(),
-		Jobs:     3,
-		Streams:  16,
+		// Reads wait until the file has 16 handles, so every session of
+		// the override is dialed and used, deterministically.
+		Env:     h.nativeEnv(mockexec.EnvSFTPHoldData + "=16"),
+		Jobs:    3,
+		Streams: 16,
+		Stdout:  &stdout,
 	}, run.ID)
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
+	if !strings.Contains(stdout.String(), "sharing 16 SFTP session(s)") {
+		t.Errorf("stdout = %q, want the stage pool sized by the --streams override", stdout.String())
+	}
 	if got := len(sftpSessionInvocations(h.invocations())); got != 16 {
 		t.Errorf("sftp sessions = %d, want 16 (the --streams override)", got)
+	}
+	if used := h.sftpDataSessions(); used != 16 {
+		t.Errorf("sessions that carried data = %d, want all 16", used)
 	}
 	got, err := os.ReadFile(filepath.Join(h.src, name))
 	if err != nil {

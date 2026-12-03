@@ -20,6 +20,11 @@ import (
 // SFTP session, with the same checkpoint, durable-completion ordering, and
 // no-clobber publish as the large-file backend.
 //
+// The stage's files share one SFTP session pool of min(files, jobs)
+// sessions (one session per concurrent file, as before), dialed once per
+// stage; the hardlink probe runs on its first session before the rest is
+// dialed, and temp cleanup reuses pool sessions.
+//
 // Auto mode assigns this backend only when rsync is unavailable, because
 // batched rsync is considerably faster for many small files; the stage exists
 // so a tree of new files can be copied on a machine that has nothing but ssh.
@@ -41,6 +46,20 @@ func (e *Executor) nativeSmallStage(ctx context.Context) error {
 		return err
 	}
 	upload := e.run.Config.Direction.Effective() != state.DirectionRemoteToLocal
+
+	var sp *stagePool
+	openPool := func(tasks []*state.Task) error {
+		var perr error
+		sp, perr = e.newStagePool(ctx, "native-small", len(tasks), 1)
+		if perr != nil {
+			if ferr := e.failBatch(tasks, fmt.Sprintf("native transfer: %v", perr)); ferr != nil {
+				return ferr
+			}
+			return perr
+		}
+		return nil
+	}
+	defer func() { sp.close(e) }()
 
 	if upload {
 		// One batched mkdir -p for every parent directory the stage needs:
@@ -70,7 +89,10 @@ func (e *Executor) nativeSmallStage(ctx context.Context) error {
 		// Publishing new files without overwriting needs the hardlink
 		// extension; without it the files fall back to rsync when it is
 		// available, and fail closed otherwise.
-		hardlinkOK, probeErr := e.probeHardlink(ctx)
+		if err := openPool(e.tasksAt(idxs)); err != nil {
+			return err
+		}
+		hardlinkOK, probeErr := e.probeHardlinkWith(ctx, sp)
 		if probeErr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -79,6 +101,11 @@ func (e *Executor) nativeSmallStage(ctx context.Context) error {
 		}
 		if !hardlinkOK {
 			return e.routeSmallWithoutHardlink(idxs, ckptDir)
+		}
+		// Routing used the first session only; the rest of the pool comes
+		// up (and may prompt) now, before any file starts.
+		if err := e.warmStagePool(ctx, sp, e.tasksAt(idxs)); err != nil {
+			return err
 		}
 	}
 
@@ -98,6 +125,12 @@ func (e *Executor) nativeSmallStage(ctx context.Context) error {
 			return err
 		}
 		tasks = active
+		if err := openPool(tasks); err != nil {
+			return err
+		}
+		if err := e.warmStagePool(ctx, sp, tasks); err != nil {
+			return err
+		}
 	}
 
 	e.logf("stage native-small: %d new file(s), up to %d concurrent transfer(s), one SFTP session each",
@@ -118,7 +151,7 @@ func (e *Executor) nativeSmallStage(ctx context.Context) error {
 		go func(t *state.Task) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if err := e.nativeSmallTask(ctx, t, ckptDir, upload); err != nil && ctx.Err() == nil {
+			if err := e.nativeSmallTask(ctx, t, ckptDir, upload, sp); err != nil && ctx.Err() == nil {
 				errsMu.Lock()
 				errs = append(errs, err.Error())
 				errsMu.Unlock()
@@ -136,7 +169,7 @@ func (e *Executor) nativeSmallStage(ctx context.Context) error {
 }
 
 // nativeSmallTask transfers or resumes one small new file natively.
-func (e *Executor) nativeSmallTask(ctx context.Context, t *state.Task, ckptDir string, upload bool) error {
+func (e *Executor) nativeSmallTask(ctx context.Context, t *state.Task, ckptDir string, upload bool, sp *stagePool) error {
 	if !upload {
 		// Downloads revalidated their remote source in one batch already.
 	} else {
@@ -169,7 +202,8 @@ func (e *Executor) nativeSmallTask(ctx context.Context, t *state.Task, ckptDir s
 	completed := 0
 	defer func() { e.progressFileDone(label, completed) }()
 	opts := multistream.TransferOptions{
-		SFTP:           e.remote.SFTPConfig(),
+		SFTP:           sp.cfg,
+		Pool:           sp.pool,
 		Streams:        1, // one file: extra sessions only add overhead
 		Workers:        1,
 		ChunkSize:      nativeChunkSize,
@@ -205,7 +239,11 @@ func (e *Executor) nativeSmallTask(ctx context.Context, t *state.Task, ckptDir s
 		if err := e.completeTask(t); err != nil {
 			return err
 		}
-		e.removeNativeTemp(ctx, result.TempPath)
+		if upload {
+			e.removeRemoteTempWith(ctx, sp, result.TempPath)
+		} else {
+			e.removeLocalTemp(result.TempPath)
+		}
 	}
 	return nil
 }

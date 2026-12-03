@@ -375,6 +375,7 @@ func (r daemonRemote) SFTPConfig() multistream.SFTPConfig {
 		OnSession: func(delta int) {
 			r.e.progressConnDelta(delta)
 		},
+		DialConcurrency: daemonDialConcurrency(client.Limits(), r.e.daemonTransport()),
 		Dial: func(ctx context.Context) (io.ReadWriteCloser, func(), error) {
 			conn, err := client.DialSFTP(ctx)
 			if err != nil {
@@ -400,6 +401,37 @@ func (r daemonRemote) SFTPConfig() multistream.SFTPConfig {
 		},
 	}
 	return cfg
+}
+
+// daemonDialConcurrency bounds the concurrent background dials of one
+// session pool on the daemon transport.
+//
+// Over TCP every SFTP session is a new mutual-TLS connection, and the
+// server takes a handshake slot (MaxPendingHandshake, advertised in its
+// limits) for it until the handshake completes; a connection that finds
+// every slot taken is closed at once, which the pool sees as a failed dial
+// that stops its ramp. The run's other TCP dials compete for the same
+// slots: exec channels (one per rsync batch) and control RPC connections.
+// Control RPCs keep one idle keep-alive connection (see
+// daemon.RPCConnBudget), so sequential RPCs (manifest, mkdir, hash,
+// heartbeat) take no slot once it exists; only per-file RPCs (stat,
+// samefile, mtime) that find it busy dial another connection, a resumed TLS
+// handshake that holds a slot briefly, at most one per job at once. A pool
+// therefore uses at most half of the slots, leaving the other half for
+// those bursts, and never more than multistream.DefaultDialConcurrency.
+// With catsyncd's default of 64 slots that is 4. A server limit of 1 makes
+// the pool dial sequentially, exactly as before.
+//
+// QUIC SFTP streams are opened on the one run connection without a TLS
+// handshake, and the stream budget the pool is sized against already
+// covers every one of them, so the default bound applies. (A real server
+// always advertises a positive MaxPendingHandshake; zero, an unknown limit,
+// also gets the default.)
+func daemonDialConcurrency(lim protocol.Limits, transport string) int {
+	if transport == "quic" || lim.MaxPendingHandshake <= 0 {
+		return multistream.DefaultDialConcurrency
+	}
+	return max(1, min(multistream.DefaultDialConcurrency, lim.MaxPendingHandshake/2))
 }
 
 func (r daemonRemote) RequireStage(ctx context.Context) error {
@@ -582,7 +614,8 @@ func (e *Executor) plannedBudget(out *PlanOutcome, jobs, streams, threshold int,
 	if err == nil {
 		smallBatch = len(batches)
 	}
-	sfwPeak = min(large, jobs)*streams + min(smallSFTP, jobs)
+	// Each native stage holds one shared pool (see nativePoolSessions).
+	sfwPeak = nativePoolSessions(large, jobs, streams) + nativePoolSessions(smallSFTP, jobs, 1)
 	execPeak = min(smallBatch, jobs)
 	if conservative > 0 {
 		execPeak++
@@ -683,7 +716,7 @@ func (e *Executor) precheckDaemonRun(run *state.Run) error {
 		}
 	}
 	batches, _ := partition.Pack(fpsync, partition.Config{MaxFiles: jobs, MaxBytes: run.Config.LargeThreshold})
-	sfwPeak := min(large, jobs)*streams + min(smallSFTP, jobs)
+	sfwPeak := nativePoolSessions(large, jobs, streams) + nativePoolSessions(smallSFTP, jobs, 1)
 	execPeak := min(len(batches), jobs) + btoi(conservative > 0)
 	needExec := run.Config.Mirror
 	if len(batches) > 0 || conservative > 0 {

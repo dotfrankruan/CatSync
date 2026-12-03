@@ -362,7 +362,7 @@ func TestTLSWithoutServerTicketsStillWorks(t *testing.T) {
 
 func TestDataDialTimingErrorCode(t *testing.T) {
 	var buf bytes.Buffer
-	r := &timingRecorder{enc: json.NewEncoder(&buf)}
+	r := &timingRecorder{w: &buf}
 	r.dataDial("tcp", dialChannelSFTP, 1500*time.Microsecond, true, nil)
 	r.dataDial("tcp", dialChannelExec, time.Millisecond, false, protocol.NewError(protocol.CodeTLSPeerMismatch, "x"))
 	r.dataDial("quic", dialChannelQUIC, time.Millisecond, false, errors.New("plain"))

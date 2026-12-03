@@ -53,9 +53,39 @@ func SFTPServerAvailable() bool {
 // resume tests. Sequential starts make the counter file race-free.
 const envSFTPFailNth = "MOCKEXEC_SFTP_FAILNTH"
 
+// EnvSFTPFailFrom makes every SFTP subsystem invocation from the Nth on exit
+// 42 without serving: a server that accepts no more sessions.
+const EnvSFTPFailFrom = "MOCKEXEC_SFTP_FAILFROM"
+
+// EnvSFTPDieAfter makes every served SFTP session die abruptly (the server is
+// killed and the mock exits 255) once it has forwarded that many bytes from
+// the client: a deterministic "ssh died mid-session".
+const EnvSFTPDieAfter = "MOCKEXEC_SFTP_DIE_AFTER"
+
 // EnvSFTPNoExt makes the emulated SFTP server advertise no extensions at
 // all: the hardlink capability probe then reports unsupported.
 const EnvSFTPNoExt = "MOCKEXEC_SFTP_NOEXT"
+
+// EnvSFTPRejectBatch makes every SFTP login that carries -o BatchMode=yes
+// fail like a password-only account under BatchMode (exit 255, "Permission
+// denied"), while interactive logins work: the eager-ramp path.
+const EnvSFTPRejectBatch = "MOCKEXEC_SFTP_REJECT_BATCH"
+
+// EnvSFTPHoldData makes every served SFTP session hold its READ and WRITE
+// requests until N FSTAT requests (one per handle a transfer opens) have
+// been seen across all sessions of the record directory, then a short
+// settle time: a file cannot finish before N handles exist, which makes
+// session-usage assertions deterministic. Each session also appends
+// "<reads> <writes>" to SFTPDataLog when it ends.
+const EnvSFTPHoldData = "MOCKEXEC_SFTP_HOLD_DATA"
+
+// SFTPDataLog is the record-directory file that EnvSFTPHoldData sessions
+// append their READ/WRITE request counts to, one line per session.
+const SFTPDataLog = "sftp-data"
+
+// sftpFstatLog counts FSTAT requests across sessions, one byte each
+// (O_APPEND single-byte writes never interleave).
+const sftpFstatLog = "sftp-fstats"
 
 // EnvSSHNative gates the ssh emulation: only with it set does the mock ssh
 // answer SFTP subsystem and controlled metadata commands against the local
@@ -104,6 +134,8 @@ func sshEmulation(args []string) (int, bool) {
 		case "-6", "-T", "-s":
 			i++
 		case "-p", "-o":
+			// -o carries the connection-multiplexing options and the
+			// BatchMode=yes that background SFTP dials use.
 			if i+1 >= len(args) {
 				return 0, false
 			}
@@ -130,6 +162,10 @@ optionsDone:
 	}
 	switch {
 	case len(cmd) == 1 && cmd[0] == "sftp":
+		if os.Getenv(EnvSFTPRejectBatch) != "" && hasBatchMode(args[:i]) {
+			fmt.Fprintln(os.Stderr, "u@h: Permission denied (publickey,password).")
+			return 255, true
+		}
 		if failNthSFTPSession() {
 			return 42, true
 		}
@@ -304,14 +340,25 @@ func extractQuotedTokens(s string) []string {
 }
 
 // failNthSFTPSession reports whether this SFTP invocation should fail: the
-// envSFTPFailNth-th subsystem call in this record directory.
+// envSFTPFailNth-th subsystem call in this record directory, or any call
+// from the EnvSFTPFailFrom-th on.
 func failNthSFTPSession() bool {
-	nth := os.Getenv(envSFTPFailNth)
-	if nth == "" {
+	nth, from := os.Getenv(envSFTPFailNth), os.Getenv(EnvSFTPFailFrom)
+	if nth == "" && from == "" {
 		return false
 	}
-	var n, count int
-	if _, err := fmt.Sscanf(nth, "%d", &n); err != nil || n <= 0 {
+	var n, f, count int
+	if nth != "" {
+		if _, err := fmt.Sscanf(nth, "%d", &n); err != nil {
+			n = 0
+		}
+	}
+	if from != "" {
+		if _, err := fmt.Sscanf(from, "%d", &f); err != nil {
+			f = 0
+		}
+	}
+	if n <= 0 && f <= 0 {
 		return false
 	}
 	dir := os.Getenv(EnvRecordDir)
@@ -324,7 +371,7 @@ func failNthSFTPSession() bool {
 	}
 	count++
 	_ = os.WriteFile(p, []byte(strconv.Itoa(count)), 0o600)
-	return count == n
+	return count == n || (f > 0 && count >= f)
 }
 
 // serveSFTP runs the real OpenSSH sftp-server with our own stdin/stdout, so
@@ -339,11 +386,149 @@ func serveSFTP() int {
 	c.Stdin = os.Stdin
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
-	if err := c.Run(); err != nil {
+	var limit int64
+	if v := os.Getenv(EnvSFTPDieAfter); v != "" {
+		if _, err := fmt.Sscanf(v, "%d", &limit); err != nil {
+			limit = 0
+		}
+	}
+	if hold := envPositive(EnvSFTPHoldData); hold > 0 && limit <= 0 {
+		return serveSFTPHeld(c, hold)
+	}
+	if limit <= 0 {
+		if err := c.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "mockexec: sftp-server: %v\n", err)
+			return 2
+		}
+		return 0
+	}
+	c.Stdin = nil
+	stdin, err := c.StdinPipe()
+	if err != nil {
+		return 2
+	}
+	if err := c.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "mockexec: sftp-server: %v\n", err)
 		return 2
 	}
+	if _, err := io.CopyN(stdin, os.Stdin, limit); err != nil {
+		// The client ended the session before the limit: orderly exit.
+		_ = stdin.Close()
+		_ = c.Wait()
+		return 0
+	}
+	// Abrupt death: the server never sees an orderly EOF.
+	_ = c.Process.Kill()
+	_ = c.Wait()
+	fmt.Fprintln(os.Stderr, "mockexec: sftp session died")
+	return 255
+}
+
+// hasBatchMode reports whether ssh options carry -o BatchMode=yes.
+func hasBatchMode(opts []string) bool {
+	for j := 0; j+1 < len(opts); j++ {
+		if opts[j] == "-o" && opts[j+1] == "BatchMode=yes" {
+			return true
+		}
+	}
+	return false
+}
+
+func envPositive(name string) int {
+	var n int
+	if v := os.Getenv(name); v != "" {
+		if _, err := fmt.Sscanf(v, "%d", &n); err != nil || n < 0 {
+			return 0
+		}
+	}
+	return n
+}
+
+// SFTP request types the held proxy looks at.
+const (
+	sshFxpRead  = 5
+	sshFxpWrite = 6
+	sshFxpFstat = 8
+)
+
+// serveSFTPHeld runs the real server behind a packet-level proxy of the
+// client's requests (see EnvSFTPHoldData).
+func serveSFTPHeld(c *exec.Cmd, hold int) int {
+	dir := os.Getenv(EnvRecordDir)
+	c.Stdin = nil
+	stdin, err := c.StdinPipe()
+	if err != nil {
+		return 2
+	}
+	if err := c.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "mockexec: sftp-server: %v\n", err)
+		return 2
+	}
+	var reads, writes int
+	released := false
+	var hdr [4]byte
+	for {
+		if _, err := io.ReadFull(os.Stdin, hdr[:]); err != nil {
+			break
+		}
+		n := int(hdr[0])<<24 | int(hdr[1])<<16 | int(hdr[2])<<8 | int(hdr[3])
+		body := make([]byte, n)
+		if _, err := io.ReadFull(os.Stdin, body); err != nil {
+			break
+		}
+		if n > 0 {
+			switch body[0] {
+			case sshFxpFstat:
+				if dir != "" {
+					if f, err := os.OpenFile(filepath.Join(dir, sftpFstatLog), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err == nil {
+						_, _ = f.Write([]byte{1})
+						_ = f.Close()
+					}
+				}
+			case sshFxpRead, sshFxpWrite:
+				if body[0] == sshFxpRead {
+					reads++
+				} else {
+					writes++
+				}
+				if !released {
+					waitForFstats(dir, hold)
+					released = true
+				}
+			}
+		}
+		if _, err := stdin.Write(hdr[:]); err != nil {
+			break
+		}
+		if _, err := stdin.Write(body); err != nil {
+			break
+		}
+	}
+	_ = stdin.Close()
+	werr := c.Wait()
+	if dir != "" {
+		if f, err := os.OpenFile(filepath.Join(dir, SFTPDataLog), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err == nil {
+			fmt.Fprintf(f, "%d %d\n", reads, writes)
+			_ = f.Close()
+		}
+	}
+	if werr != nil {
+		return 2
+	}
 	return 0
+}
+
+// waitForFstats blocks until n FSTAT requests were seen (bounded, so a
+// broken test fails instead of hanging), then lets the last handle settle.
+func waitForFstats(dir string, n int) {
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		if fi, err := os.Stat(filepath.Join(dir, sftpFstatLog)); err == nil && fi.Size() >= int64(n) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
 }
 
 // serveInMemNoExt serves an in-memory SFTP server that advertises no

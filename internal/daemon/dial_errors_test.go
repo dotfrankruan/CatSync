@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -138,7 +137,7 @@ func TestDialTLSClassifiesFailures(t *testing.T) {
 // client_closing, except a real pin mismatch.
 func TestTimingDialErrDuringClose(t *testing.T) {
 	var buf bytes.Buffer
-	c := &Client{timing: &timingRecorder{enc: json.NewEncoder(&buf)}}
+	c := &Client{timing: &timingRecorder{w: &buf}}
 	peerClosed := &dataDialError{pe: protocol.NewError(protocol.CodeControlChannelLost, "x"), reason: dialReasonPeerClosed}
 	pin := &dataDialError{pe: protocol.NewError(protocol.CodeTLSPeerMismatch, "x"), reason: dialReasonPinMismatch}
 	if got := c.timingDialErr(peerClosed); got != error(peerClosed) {
