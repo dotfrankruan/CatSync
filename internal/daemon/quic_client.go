@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -158,8 +159,11 @@ func (c *Client) quicStreamRequest(ctx context.Context, path string, req any) (i
 		_ = st.Close()
 		return nil, protocol.NewError(protocol.CodeControlChannelLost, "write control frame: %v", err)
 	}
+	if c.testHookQUICRequestWritten != nil {
+		c.testHookQUICRequestWritten(st)
+	}
 	// The request is complete; only the response direction remains.
-	if err := st.Close(); err != nil {
+	if err := st.Close(); err != nil && !peerStoppedReading(st) {
 		st.CancelRead(0)
 		return nil, protocol.NewError(protocol.CodeControlChannelLost, "close control write side: %v", err)
 	}
@@ -196,6 +200,24 @@ func (c *Client) quicStreamRequest(ctx context.Context, path string, req any) (i
 		return nil, protocol.NewError(protocol.CodeInternal, "rpc %s returned unknown status %d", path, status[0])
 	}
 	return st, nil
+}
+
+// peerStoppedReading reports whether the stream's send side was reset only
+// because the peer sent STOP_SENDING.
+//
+// The server frames each CONTROL request by length, so it does not wait for
+// the client's FIN. A fast handler can read the request, write the whole
+// response, and call CancelRead (STOP_SENDING) before the client goroutine
+// reaches st.Close. quic-go then marks the send side as reset, and Close
+// returns "close called for canceled stream" even though the full request was
+// written and the full response is already buffered. That is not a lost
+// control channel: the request is complete, and the response read that
+// follows decides the outcome. A server reject (CancelWrite) or a lost
+// connection still fails that read. A local CancelWrite has Remote == false
+// and keeps failing here.
+func peerStoppedReading(st *quic.Stream) bool {
+	var se *quic.StreamError
+	return errors.As(context.Cause(st.Context()), &se) && se.Remote
 }
 
 func newQuicStreamBody(rw io.ReadWriteCloser) io.ReadCloser {

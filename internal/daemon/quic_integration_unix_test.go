@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -429,4 +430,74 @@ func TestQUICExecStreamsConcurrent(t *testing.T) {
 	if code, stats := ts.shutdown(); code != 0 || !stats.Drained {
 		t.Errorf("exit=%d stats=%+v", code, stats)
 	}
+}
+
+// waitSendSideCancelled blocks until the stream's send side is cancelled
+// (STOP_SENDING from the peer, a local CancelWrite, or connection loss) and
+// returns the cause.
+func waitSendSideCancelled(t *testing.T, st *quic.Stream) error {
+	t.Helper()
+	select {
+	case <-st.Context().Done():
+		return context.Cause(st.Context())
+	case <-time.After(5 * time.Second):
+		t.Error("send side was never cancelled")
+		return nil
+	}
+}
+
+// TestQUICControlStopSendingBeforeClose forces the ordering seen in the
+// TestDaemonDirectorySourceDestinationRoot/quic flake: the server reads the
+// length-framed request, answers it, and sends STOP_SENDING before the
+// client closes its write side. The answered RPC must succeed, and a server
+// reject that also sends STOP_SENDING must still fail as
+// CONTROL_CHANNEL_LOST.
+func TestQUICControlStopSendingBeforeClose(t *testing.T) {
+	t.Run("answered", func(t *testing.T) {
+		root := t.TempDir()
+		ts := startTestServerQUIC(t, nil)
+		c := bootstrapQUIC(t, ts)
+		var cause error
+		c.testHookQUICRequestWritten = func(st *quic.Stream) { cause = waitSendSideCancelled(t, st) }
+		st, err := c.Stat(context.Background(), root)
+		c.testHookQUICRequestWritten = nil
+		var se *quic.StreamError
+		if !errors.As(cause, &se) || !se.Remote {
+			t.Fatalf("hook cause = %v, want a remote STOP_SENDING", cause)
+		}
+		if err != nil {
+			t.Fatalf("stat after STOP_SENDING: %v", err)
+		}
+		if st.Type != protocol.StatDir {
+			t.Fatalf("stat type = %s", st.Type)
+		}
+		if code, _ := ts.shutdown(); code != 0 {
+			t.Errorf("exit = %d", code)
+		}
+	})
+
+	t.Run("server_reject", func(t *testing.T) {
+		srvCh := make(chan *server, 1)
+		ts := startTestServerQUIC(t, func(cfg *ServerConfig) {
+			cfg.testHookServer = func(s *server) { srvCh <- s }
+		})
+		c := bootstrapQUIC(t, ts)
+		srv := <-srvCh
+		// Hold every CONTROL slot, so the server resets the next CONTROL
+		// stream with CancelWrite + CancelRead.
+		for i := 0; i < cap(srv.quicCtrlSem); i++ {
+			srv.quicCtrlSem <- struct{}{}
+		}
+		c.testHookQUICRequestWritten = func(st *quic.Stream) { waitSendSideCancelled(t, st) }
+		_, err := c.Stat(context.Background(), t.TempDir())
+		c.testHookQUICRequestWritten = nil
+		for i := 0; i < cap(srv.quicCtrlSem); i++ {
+			<-srv.quicCtrlSem
+		}
+		var pe *protocol.Error
+		if !errors.As(err, &pe) || pe.Code != protocol.CodeControlChannelLost {
+			t.Fatalf("rejected stat = %v, want CONTROL_CHANNEL_LOST", err)
+		}
+		_, _ = ts.shutdown()
+	})
 }
