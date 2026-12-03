@@ -630,6 +630,11 @@ func (e *Executor) precheckDaemon(out *PlanOutcome) error {
 		if !client.Features().Exec {
 			return fmt.Errorf("%w: the remote daemon cannot run rsync (exec channel disabled); install rsync on the remote host or use --transport ssh", protocolError(protocol.CodeFeatureUnavailable))
 		}
+	} else {
+		execPeak = 0
+	}
+	if err := e.checkTotalCapacity(sfwPeak, execPeak, jobs, lim.MaxConns); err != nil {
+		return err
 	}
 	return e.validateDaemonPaths(out)
 }
@@ -698,6 +703,11 @@ func (e *Executor) precheckDaemonRun(run *state.Run) error {
 		if !client.Features().Exec {
 			return fmt.Errorf("%w: the remote daemon cannot run rsync (exec channel disabled)", protocolError(protocol.CodeFeatureUnavailable))
 		}
+	} else {
+		execPeak = 0
+	}
+	if err := e.checkTotalCapacity(sfwPeak, execPeak, jobs, lim.MaxConns); err != nil {
+		return err
 	}
 	for _, t := range run.Tasks {
 		if !utf8.ValidString(t.Path) {
@@ -720,6 +730,24 @@ func (e *Executor) checkCapacity(kind string, required, limit int) error {
 	}
 	return fmt.Errorf("%w: the plan needs up to %d concurrent %s connections but the remote daemon allows %d; lower --jobs/--streams or raise the server budget",
 		protocolError(protocol.CodeConnectionLimit), required, kind, limit)
+}
+
+// checkTotalCapacity checks the planned direct-TCP peak against the
+// server's global connection budget (MaxConns). Every SFTP stream and exec
+// channel is its own TCP connection there, and control RPCs need
+// daemon.RPCConnBudget(jobs) more. QUIC multiplexes one connection, and a
+// zero MaxConns (not advertised) is not checked.
+func (e *Executor) checkTotalCapacity(sftpPeak, execPeak, jobs, maxConns int) error {
+	if e.daemonTransport() == "quic" || maxConns <= 0 {
+		return nil
+	}
+	rpc := daemon.RPCConnBudget(jobs)
+	required := sftpPeak + execPeak + rpc
+	if required <= maxConns {
+		return nil
+	}
+	return fmt.Errorf("%w: the plan needs up to %d concurrent daemon connections (%d SFTP + %d exec + %d control RPC) but the remote daemon allows %d (--max-conns); lower --jobs/--streams or raise --max-conns",
+		protocolError(protocol.CodeConnectionLimit), required, sftpPeak, execPeak, rpc, maxConns)
 }
 
 // validateDaemonPaths rejects paths the daemon protocol cannot represent.

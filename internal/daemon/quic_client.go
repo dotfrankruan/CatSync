@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/quic-go/quic-go"
 
@@ -212,15 +213,21 @@ func (c *Client) execQUIC(ctx context.Context, program string, args []string) (*
 	if c.quicConn == nil {
 		return nil, protocol.NewError(protocol.CodeControlChannelLost, "QUIC connection is closed")
 	}
+	start := time.Now()
 	st, err := c.quicConn.OpenStreamSync(ctx)
 	if err != nil {
-		return nil, protocol.NewError(protocol.CodeControlChannelLost, "open exec stream: %v", err)
+		err = protocol.NewError(protocol.CodeControlChannelLost, "open exec stream: %v", err)
+		c.timing.dataDial("quic", dialChannelExec, time.Since(start), false, err)
+		return nil, err
 	}
 	if _, err := st.Write([]byte{protocol.StreamExec}); err != nil {
 		st.CancelRead(0)
 		_ = st.Close()
-		return nil, protocol.NewError(protocol.CodeControlChannelLost, "write exec stream header: %v", err)
+		err = protocol.NewError(protocol.CodeControlChannelLost, "write exec stream header: %v", err)
+		c.timing.dataDial("quic", dialChannelExec, time.Since(start), false, err)
+		return nil, err
 	}
+	c.timing.dataDial("quic", dialChannelExec, time.Since(start), false, nil)
 	line, err := strictjsonEncodeExec(program, args)
 	if err != nil {
 		st.CancelRead(0)

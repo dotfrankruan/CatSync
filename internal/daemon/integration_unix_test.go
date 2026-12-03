@@ -89,6 +89,13 @@ type testServer struct {
 // startTestServer runs Serve over in-memory pipes and bootstraps a client.
 func startTestServer(t *testing.T, mutate func(*ServerConfig)) *testServer {
 	t.Helper()
+	return startTestServerBoot(t, mutate, nil)
+}
+
+// startTestServerBoot is startTestServer with an optional client bootstrap
+// mutation (for example RequestHandoff).
+func startTestServerBoot(t *testing.T, mutate func(*ServerConfig), mutateBoot func(*BootstrapConfig)) *testServer {
+	t.Helper()
 	serverInR, clientInW := io.Pipe()
 	clientOutR, serverOutW := io.Pipe()
 	res := newServerResult()
@@ -113,7 +120,7 @@ func startTestServer(t *testing.T, mutate func(*ServerConfig)) *testServer {
 	go func() { res.finish(Serve(ctx, cfg)) }()
 	sess := &testSession{r: clientOutR, w: clientInW, res: res, closed: make(chan struct{})}
 	ts := &testServer{t: t, res: res, stats: stats, sess: sess, cancel: cancel}
-	client, err := Bootstrap(context.Background(), BootstrapConfig{
+	bcfg := BootstrapConfig{
 		Transport:         staticTransport{sess},
 		Version:           "test-client",
 		Host:              "127.0.0.1",
@@ -121,7 +128,11 @@ func startTestServer(t *testing.T, mutate func(*ServerConfig)) *testServer {
 		ControlTimeout:    3 * time.Second,
 		HeartbeatInterval: 100 * time.Millisecond,
 		CloseTimeout:      5 * time.Second,
-	})
+	}
+	if mutateBoot != nil {
+		mutateBoot(&bcfg)
+	}
+	client, err := Bootstrap(context.Background(), bcfg)
 	if err != nil {
 		cancel()
 		t.Fatalf("bootstrap: %v", err)

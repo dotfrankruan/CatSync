@@ -18,6 +18,13 @@ import (
 	"github.com/dotfrankruan/CatSync/internal/daemon/protocol"
 )
 
+// httpServerIdleTimeout closes keep-alive RPC connections that carry no
+// request for this long. The client retires idle connections after half of
+// this (rpcIdleConnTimeout). The idle monitor (--idle-timeout), MaxConns
+// eviction (admit), and DRAINING can close an idle connection sooner; see
+// rpcIdleConnTimeout for how the client handles that.
+const httpServerIdleTimeout = 60 * time.Second
+
 // ServerConfig is one one-shot server invocation.
 type ServerConfig struct {
 	// Listen is the TCP listen address, for example ":43411" or
@@ -66,6 +73,10 @@ type ServerConfig struct {
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
+
+	// testHookServer, when set by an in-package test, receives the server
+	// once it is built, before it accepts data connections.
+	testHookServer func(*server)
 }
 
 func (c *ServerConfig) applyDefaults() {
@@ -153,6 +164,9 @@ type counters struct {
 	execActive   atomic.Int64
 	children     atomic.Int64
 	alpnRejected atomic.Int64
+	// rpcIdleEvicted counts idle keep-alive RPC connections closed to admit
+	// a new connection at the MaxConns cap.
+	rpcIdleEvicted atomic.Int64
 }
 
 // server is one serving listener after bootstrap.
@@ -166,10 +180,14 @@ type server struct {
 	httpLn    *chanListener
 	counters  counters
 
-	pendingSem   chan struct{}
-	mu           sync.Mutex
-	conns        map[*trackedConn]struct{}
-	pending      map[net.Conn]struct{}
+	pendingSem chan struct{}
+	mu         sync.Mutex
+	conns      map[*trackedConn]struct{}
+	pending    map[net.Conn]struct{}
+	// connChanged is closed (and cleared) when a tracked connection closes
+	// or an RPC connection changes HTTP state; admit waits on it. Guarded
+	// by mu, created on demand.
+	connChanged  chan struct{}
 	children     map[*childProcess]struct{}
 	closedOnce   sync.Once
 	shutdownOnce sync.Once
@@ -283,7 +301,7 @@ func Serve(ctx context.Context, cfg ServerConfig) int {
 			}
 			qcfg.Tracer = tracer
 		}
-		quicLn, err = quic.ListenAddr(cfg.Listen, serverTLSConfig(serverPair, clientCert, quicProtos), qcfg)
+		quicLn, err = quic.ListenAddr(cfg.Listen, quicListenerTLSConfig(serverPair, clientCert, quicProtos), qcfg)
 		if err != nil {
 			return bootstrapFailure(writer, logf, protocol.NewError(protocol.CodePortInUse, "listen quic %s: %v", cfg.Listen, err))
 		}
@@ -325,7 +343,9 @@ func Serve(ctx context.Context, cfg ServerConfig) int {
 	defer cancel()
 	srv := &server{
 		cfg: cfg, ctx: serverCtx, cancel: cancel,
-		tlsConfig:   serverTLSConfig(serverPair, clientCert, protos),
+		// One Config per run: its auto-generated ticket keys are this
+		// process's alone, so tickets never cross catsyncd instances.
+		tlsConfig:   resumableServerTLSConfig(serverPair, clientCert, protos),
 		listener:    listener,
 		transport:   cfg.Transport,
 		quicLn:      quicLn,
@@ -342,6 +362,9 @@ func Serve(ctx context.Context, cfg ServerConfig) int {
 		shutdownReq: make(chan bool, 1),
 	}
 	srv.lastDirect.Store(time.Now().UnixNano())
+	if cfg.testHookServer != nil {
+		cfg.testHookServer(srv)
+	}
 	if cfg.Transport == "quic" {
 		go srv.quicAcceptLoop(logf)
 	} else {
@@ -349,7 +372,9 @@ func Serve(ctx context.Context, cfg ServerConfig) int {
 		srv.http = &http.Server{
 			Handler:           srv.httpHandler(),
 			ReadHeaderTimeout: 10 * time.Second,
-			IdleTimeout:       60 * time.Second,
+			IdleTimeout:       httpServerIdleTimeout,
+			ConnState:         trackRPCConnState,
+			ConnContext:       rpcConnContext,
 		}
 		go func() {
 			if err := srv.http.Serve(srv.httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
@@ -485,19 +510,10 @@ func (s *server) acceptLoop(logf func(string, ...any)) {
 
 // handleConn performs the TLS handshake, enforces ALPN, then dispatches.
 func (s *server) handleConn(conn net.Conn) {
-	if s.atCapacity() {
+	if !s.admit(conn) {
 		_ = conn.Close()
 		return
 	}
-	select {
-	case s.pendingSem <- struct{}{}:
-	default:
-		_ = conn.Close()
-		return
-	}
-	s.mu.Lock()
-	s.pending[conn] = struct{}{}
-	s.mu.Unlock()
 	releasePending := func() {
 		s.mu.Lock()
 		delete(s.pending, conn)
@@ -520,7 +536,7 @@ func (s *server) handleConn(conn net.Conn) {
 		return
 	}
 	if alpn == protocol.ALPNHTTP {
-		tc := newTrackedConn(tlsConn, s)
+		tc := newTrackedRPCConn(tlsConn, s)
 		if !s.httpLn.push(tc) {
 			_ = tc.Close()
 			return
@@ -580,7 +596,67 @@ func (s *server) runSFTPChild(conn io.ReadWriter) {
 func (s *server) atCapacity() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.atCapacityLocked()
+}
+
+func (s *server) atCapacityLocked() bool {
 	return len(s.conns)+len(s.pending) >= s.cfg.Limits.MaxConns
+}
+
+// admit registers a just-accepted connection as a pending handshake, or
+// reports false when it must be dropped. It takes a pending-handshake slot
+// first, then checks the global MaxConns budget. When that budget is full,
+// the least recently used evictable RPC connection is closed to make room
+// (see rpcEvictability), so idle RPC connections never block an SFTP,
+// exec, or RPC dial. A connection with request bytes read since its last
+// response is never evicted, nor is an SFTP or exec connection.
+//
+// If nothing is evictable yet but an RPC connection is about to be (its
+// response is being finished, or it is a connection without a request
+// still inside rpcNewConnGrace), admit waits for it, at most rpcEvictWait.
+// If the client is sending a request on the evicted connection at that
+// moment, it sees the keep-alive race and retries replay-safe routes
+// (rpc_replay.go).
+func (s *server) admit(conn net.Conn) bool {
+	select {
+	case s.pendingSem <- struct{}{}:
+	default:
+		return false
+	}
+	deadline := time.Now().Add(rpcEvictWait)
+	var victim *trackedConn
+	s.mu.Lock()
+	for s.atCapacityLocked() {
+		now := time.Now()
+		var soon bool
+		var wakeAt time.Time
+		victim, soon, wakeAt = s.rpcEvictionCandidateLocked(now)
+		if victim != nil {
+			// Unregister now so the slot is free before the close
+			// completes and no concurrent admit picks the same victim.
+			delete(s.conns, victim)
+			break
+		}
+		if !soon || !now.Before(deadline) || (s.ctx != nil && s.ctx.Err() != nil) {
+			s.mu.Unlock()
+			<-s.pendingSem
+			return false
+		}
+		if wakeAt.IsZero() || wakeAt.After(deadline) {
+			wakeAt = deadline
+		}
+		changed := s.connChangedLocked()
+		s.mu.Unlock()
+		s.waitConnChange(changed, wakeAt)
+		s.mu.Lock()
+	}
+	s.pending[conn] = struct{}{}
+	s.mu.Unlock()
+	if victim != nil {
+		s.counters.rpcIdleEvicted.Add(1)
+		_ = victim.Close()
+	}
+	return true
 }
 
 // shutdown performs the DRAINING sequence in the documented order and closes
@@ -792,11 +868,28 @@ type trackedConn struct {
 	net.Conn
 	srv        *server
 	lastActive atomic.Int64
+	// rpc marks an HTTP RPC connection. It is set before the connection is
+	// registered and never changes; only RPC connections keep rpcState and
+	// can be evicted at the MaxConns cap.
+	rpc      bool
+	created  time.Time
+	rpcMu    sync.Mutex
+	rpcState rpcConnState
 }
 
+// newTrackedConn registers an SFTP or exec connection.
 func newTrackedConn(c net.Conn, s *server) *trackedConn {
-	tc := &trackedConn{Conn: c, srv: s}
-	tc.lastActive.Store(time.Now().UnixNano())
+	return s.track(&trackedConn{Conn: c, srv: s})
+}
+
+// newTrackedRPCConn registers an HTTP RPC connection.
+func newTrackedRPCConn(c net.Conn, s *server) *trackedConn {
+	return s.track(&trackedConn{Conn: c, srv: s, rpc: true})
+}
+
+func (s *server) track(tc *trackedConn) *trackedConn {
+	tc.created = time.Now()
+	tc.lastActive.Store(tc.created.UnixNano())
 	s.mu.Lock()
 	s.conns[tc] = struct{}{}
 	s.mu.Unlock()
@@ -805,12 +898,18 @@ func newTrackedConn(c net.Conn, s *server) *trackedConn {
 
 func (t *trackedConn) Read(p []byte) (int, error) {
 	n, err := t.Conn.Read(p)
+	if n > 0 {
+		t.noteRequestBytes()
+	}
 	t.lastActive.Store(time.Now().UnixNano())
 	return n, err
 }
 
 func (t *trackedConn) Write(p []byte) (int, error) {
 	n, err := t.Conn.Write(p)
+	if n > 0 {
+		t.noteResponseBytes()
+	}
 	t.lastActive.Store(time.Now().UnixNano())
 	return n, err
 }
@@ -818,6 +917,7 @@ func (t *trackedConn) Write(p []byte) (int, error) {
 func (t *trackedConn) Close() error {
 	t.srv.mu.Lock()
 	delete(t.srv.conns, t)
+	t.srv.notifyConnChangedLocked()
 	t.srv.mu.Unlock()
 	return t.Conn.Close()
 }
