@@ -145,6 +145,7 @@ Completions list commands and flags, generated from the real flag set.
 | `--large-threshold SIZE` | `512MiB` | Size at or above which a file is “large”. |
 | `--port N` | ssh config | Explicit SSH port; persisted for resume. |
 | `--ipv6` | off | Restrict SSH/SFTP/rsync to IPv6. |
+| `--ssh-mux auto\|off` | `auto` | Share one SSH connection for short remote commands; see [SSH connection sharing](#ssh-connection-sharing). Not recorded; `resume` accepts it too. |
 | `--on-auth-failure` | `fail` | `fail` or `retry` after an authentication rejection. |
 | `--fresh` | off | Start a new run instead of resuming the matching one. |
 | `--state-dir DIR` | XDG state | Run-state directory. |
@@ -159,11 +160,122 @@ Raw `--delete` is rejected; choose `copy` or `sync` explicitly.
 SFTP sessions for one large file. Both default to 4 and are capped at 64. An
 estimated peak above 64 connections prints one warning but is not refused.
 
+### SSH connection sharing
+
+Besides its data streams, the SSH transport runs many short `ssh host command`
+processes: the remote manifest, `mkdir -p`, the destination-root check, the
+exact-mtime `touch`, the `test a -ef b` publish probe, the remote source
+identity query, and the remote SHA-256 batches. Without sharing, each one does
+its own TCP connect, key exchange, and authentication, and may prompt again for
+a password, passphrase, or hardware-key PIN.
+
+With `--ssh-mux auto` (the default on Linux and macOS), `copy`, `sync`, and
+`resume` first run `ssh [-6] [-p N] -G [user@]host`, which prints the effective
+`ssh_config` without connecting. Then, unless your configuration already shares
+connections for the host (see below), they start one private OpenSSH master
+before planning:
+
+```text
+ssh [-6] [-p N] -o ControlMaster=yes -o ControlPath=/tmp/catsync-XXXX/m \
+    -o ControlPersist=60 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+    [-o ConnectTimeout=30] -N -f [user@]host
+```
+
+- **One authentication, before progress output.** The master authenticates in
+  the foreground and runs no remote command, so its prompts appear before the
+  progress display starts.
+- **Short commands reuse it.** They run with
+  `-o ControlMaster=no -o ControlPath=/tmp/catsync-XXXX/m` and never become a
+  master themselves. At most two use the master at the same time; the others
+  wait for a slot. Each one is a session on the master's single connection,
+  and sshd's `MaxSessions` (default 10, often 2 on hardened servers) limits
+  sessions per connection.
+- **When the master cannot serve a command, it connects directly.** This
+  happens if the master failed to start, exited, or died, or if the server
+  refuses a session. A direct connection authenticates on its own and **may
+  prompt during progress** (passwords, passphrases without an agent, hardware
+  keys, MFA). CatSync handles the cases like this:
+  - A refused session ("Session open refused by peer") lowers the limit of
+    concurrent shared commands by one. A refusal when that limit is already
+    one stops sharing for the rest of the run.
+  - A master that has gone away stops sharing for the rest of the run, with
+    one warning. Later commands connect directly right away instead of trying
+    the socket first.
+  - A shared command that fails before running remotely (ssh exit 255, no
+    output except mux messages) is run once more over a direct connection.
+    Every short command is safe to repeat: `touch -m -d @T` sets an absolute
+    time, `mkdir -p` is idempotent, and the rest only read.
+  - OpenSSH's own mux messages are removed from the command's stderr, so error
+    messages show the real cause.
+- **Data streams never use it.** SFTP sessions and rsync's `-e ssh` transport
+  run with `-o ControlMaster=no -o ControlPath=none`. One multiplexed TCP
+  connection would give every stream one congestion window and one set of SSH
+  channel windows, which defeats `--streams` and `--jobs`.
+- **Bounded start.** `ConnectTimeout=30` is added to the master only, and only
+  when `ssh -G` reports no `ConnectTimeout` of yours. It bounds the TCP connect
+  and the SSH banner exchange, not authentication, so a password prompt is
+  never cut short.
+- **Failure is not fatal.** If `ssh -G` fails (not OpenSSH, or a broken
+  `ssh_config`), or the master cannot start (unreachable host, rejected
+  authentication), CatSync prints one warning and runs without sharing.
+
+**Lifetime.** The socket lives in a fresh 0700 directory under `/tmp` (short
+enough for the 104-byte Unix socket limit on macOS). At the end of the run, on
+success, failure, Ctrl-C, SIGTERM, or SIGHUP (a closed terminal or SSH session),
+CatSync sends `ssh -O exit` and removes the directory. A second signal during
+that cleanup runs `ssh -O exit` once more, bounded to 2 seconds, removes the
+directory, and then ends CatSync with that signal.
+
+OpenSSH's `ControlPersist` timer runs only while no client is connected. While
+the run lasts, CatSync connects to the socket every 20 seconds (locally; nothing
+crosses the network), which keeps the master up through long data stages
+without any short command. If CatSync is killed with SIGKILL, these probes stop
+and the master exits by itself at most 60 seconds later. The directory it leaves
+is removed by the next CatSync run that starts a master.
+
+**Interaction with your ssh_config.**
+
+- If `ssh -G` shows a `ControlPath` for the host, you already share
+  connections, often because each authentication costs an MFA prompt, a
+  hardware-key touch, or a bastion hop. CatSync then keeps your setup exactly:
+  it starts no private master and adds no `ControlMaster`/`ControlPath` option
+  to any command, including data streams. It prints one notice before the
+  transfer. All parallel data streams then share your master's single TCP
+  connection, which limits throughput. For separate data connections, disable
+  `ControlMaster` for that host (for example with a separate `Host` alias).
+- Otherwise CatSync's command-line `-o` options apply to its own processes
+  only. `ssh -G` never connects, but it does run `Match exec` commands from
+  your configuration, as every `ssh` invocation does.
+
+`--ssh-mux off` adds no `ControlMaster` or `ControlPath` option anywhere and
+skips `ssh -G`; your `ssh_config` decides everything, as in releases before
+this option. `catsync doctor` reports whether sharing is available. On Windows,
+whose OpenSSH has no `ControlMaster`, CatSync never adds these options. A dry
+run (`sync --dry-run`) and `plan` never start a master.
+
+**Security of the shared socket.** While the master runs, any process running
+as your user, and root, can open sessions or port forwards through the
+authenticated connection without your key passphrase, hardware-key touch, or
+MFA. This is the same exposure as an `ssh-agent` socket, which a same-user
+process can use to authenticate as you for as long as the agent runs, and as
+any `ControlMaster` you configure yourself. Other users cannot reach the socket:
+its directory is a fresh 0700 directory that CatSync checks for owner, mode,
+and type. CatSync keeps the window short: the run itself, plus at most 60
+seconds after SIGKILL. The master also holds any `LocalForward` or
+`DynamicForward` from your `ssh_config` for the length of the run. If this
+matters for a host, use `--ssh-mux off`.
+
+The daemon transport (`--transport daemon`) starts no master: its short
+operations are RPCs on the authenticated data channel, and its single
+bootstrap `ssh` is unchanged. Sharing that bootstrap would gain nothing,
+and it could keep an `ssh-forward` tunnel or the detached handoff tied to a
+master that outlives the session.
+
 ## Transport modes
 
 | Mode | Selection | Data path | SSH after handoff |
 | --- | --- | --- | --- |
-| SSH | default | one SSH/SFTP connection per stream | N/A |
+| SSH | default | one SSH/SFTP connection per stream; short commands share one master | N/A |
 | Daemon direct TCP | `--transport daemon` | pinned mTLS TCP | Can exit |
 | Daemon direct QUIC | `... --daemon-transport quic` | pinned QUIC TLS 1.3 | Can exit; experimental |
 | Daemon SSH-forward | `... --daemon-bootstrap ssh-forward` | mTLS inside SSH tunnel | Required |
@@ -354,3 +466,6 @@ Values are never printed. `CATSYNC_FPSYNC`, `CATSYNC_FPART`, and
 - `copy` never deletes; `sync` deletion is delayed until after successful
   transfer and checksum reconciliation.
 - CatSync never reads or prints credentials or private keys.
+- The SSH connection-sharing socket is reachable only by your user (and root)
+  and only while the run lasts, plus at most 60 seconds after SIGKILL; see
+  [SSH connection sharing](#ssh-connection-sharing).

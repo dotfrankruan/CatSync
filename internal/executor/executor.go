@@ -44,6 +44,7 @@ import (
 	"github.com/dotfrankruan/CatSync/internal/process"
 	progressui "github.com/dotfrankruan/CatSync/internal/progress"
 	"github.com/dotfrankruan/CatSync/internal/rsh"
+	"github.com/dotfrankruan/CatSync/internal/sshmux"
 	"github.com/dotfrankruan/CatSync/internal/state"
 	"github.com/dotfrankruan/CatSync/internal/target"
 )
@@ -158,6 +159,14 @@ type Config struct {
 	// DaemonExplicit records which daemon flags the user set on a resume, so
 	// only those dimensions override the recorded run configuration.
 	DaemonExplicit map[string]bool
+	// SSHMux selects OpenSSH connection multiplexing for the SSH transport:
+	// "auto" starts one private master per run that the short auxiliary
+	// ssh commands share, and opts every data stream out of multiplexing;
+	// "off" or empty adds no multiplexing options anywhere, leaving
+	// ssh_config in charge. The CLI default is auto. It is a per-invocation
+	// connection setting, so it is never recorded in run state: a resume
+	// uses the value of the resuming invocation.
+	SSHMux string
 	// AuthRetry enables the interactive re-authentication loop: a stage that
 	// fails because ssh authentication was rejected (for example an expired
 	// certificate) asks the operator to renew the credentials and then retries
@@ -256,6 +265,9 @@ func (c *Config) validateResume() error {
 	if strings.TrimSpace(c.StateDir) == "" {
 		return fmt.Errorf("%w: state directory is empty", ErrInvalidConfig)
 	}
+	if c.SSHMux != "" && !sshmux.ValidMode(c.SSHMux) {
+		return fmt.Errorf("%w: unknown ssh multiplexing mode %q", ErrInvalidConfig, c.SSHMux)
+	}
 	return nil
 }
 
@@ -308,6 +320,13 @@ type Executor struct {
 	rshAgent   *rsh.Agent
 	rshEnv     []string
 	rshCommand string
+
+	// mux is the run's private ssh multiplexing master (nil when off,
+	// unsupported, or it could not start); muxTried prevents a second
+	// start attempt, and muxMode is the mode it settled on. See sshmux.go.
+	mux      *sshmux.Master
+	muxTried bool
+	muxMode  string
 }
 
 func newExecutor(cfg Config) (*Executor, error) {
@@ -606,13 +625,13 @@ func (e *Executor) failBatch(tasks []*state.Task, msg string) error {
 // populated or legitimately empty map (the destination directory exists or
 // was proven absent), false on any collection failure.
 func (e *Executor) collectManifest(ctx context.Context, dest target.Destination, ipv6 bool) (map[string]discovery.RemoteEntry, bool, error) {
-	argv, err := discovery.ManifestCommandProgPort(e.progs.ssh(), dest, ipv6, e.sshPort())
+	argv, err := discovery.ManifestCommandProgPort(e.progs.ssh(), dest, ipv6, e.sshPort(), e.auxSSHOptions(dest)...)
 	if err != nil {
 		return nil, false, err
 	}
 	var stdout, stderr strings.Builder
 	err = e.withConnection(func() error {
-		return process.Run(ctx, process.Spec{
+		return e.runAux(ctx, process.Spec{
 			Name:   argv[0],
 			Args:   argv[1:],
 			Env:    e.cfg.Env,
@@ -647,13 +666,13 @@ func (e *Executor) collectManifest(ctx context.Context, dest target.Destination,
 // A missing source is a hard error, unlike a missing upload destination,
 // which is an authoritative empty destination.
 func (e *Executor) collectRemoteSource(ctx context.Context, source target.Destination, ipv6 bool) (root, file string, entries []discovery.Entry, err error) {
-	argv, err := discovery.SourceManifestCommandProgPort(e.progs.ssh(), source, ipv6, e.sshPort())
+	argv, err := discovery.SourceManifestCommandProgPort(e.progs.ssh(), source, ipv6, e.sshPort(), e.auxSSHOptions(source)...)
 	if err != nil {
 		return "", "", nil, err
 	}
 	var stdout, stderr strings.Builder
 	runErr := e.withConnection(func() error {
-		return process.Run(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: e.cfg.Env, Stdout: &stdout, Stderr: &stderr})
+		return e.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: e.cfg.Env, Stdout: &stdout, Stderr: &stderr})
 	})
 	if runErr != nil {
 		var exitErr *process.ExitError
@@ -714,13 +733,13 @@ func (e *Executor) mkdirRemoteParents(ctx context.Context, dest target.Destinati
 	if len(dirs) == 0 {
 		return nil
 	}
-	argv, err := discovery.MkdirCommandProgPort(e.progs.ssh(), dest, ipv6, e.sshPort(), dirs)
+	argv, err := discovery.MkdirCommandProgPort(e.progs.ssh(), dest, ipv6, e.sshPort(), dirs, e.auxSSHOptions(dest)...)
 	if err != nil {
 		return err
 	}
 	var stderr strings.Builder
 	if err := e.withConnection(func() error {
-		return process.Run(ctx, process.Spec{
+		return e.runAux(ctx, process.Spec{
 			Name:   argv[0],
 			Args:   argv[1:],
 			Env:    e.cfg.Env,
@@ -788,6 +807,9 @@ func Plan(ctx context.Context, cfg Config) (*PlanOutcome, error) {
 	if err := cfg.validateFull(); err != nil {
 		return nil, err
 	}
+	// A plan runs one manifest ssh command; a multiplexing master would only
+	// add processes, so plan never starts one.
+	cfg.SSHMux = sshmux.ModeOff
 	e, err := newExecutor(cfg)
 	if err != nil {
 		return nil, err

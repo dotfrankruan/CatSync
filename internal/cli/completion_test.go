@@ -12,7 +12,7 @@ func TestCompletionScripts(t *testing.T) {
 		if code := Run([]string{"completion", shell}, &out, &errb, "test"); code != ExitOK {
 			t.Fatalf("%s: exit %d, stderr %q", shell, code, errb.String())
 		}
-		for _, want := range []string{"sync", "resume", "jobs", "dry-run", "large-threshold"} {
+		for _, want := range []string{"sync", "resume", "jobs", "dry-run", "large-threshold", "ssh-mux"} {
 			if !strings.Contains(out.String(), want) {
 				t.Errorf("%s: output missing %q", shell, want)
 			}

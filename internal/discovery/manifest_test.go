@@ -434,6 +434,36 @@ func TestSSHCommandsCustomPort(t *testing.T) {
 	}
 }
 
+// TestSSHCommandsMuxOptions: connection-multiplexing options land after -6
+// and -p and before the host in every auxiliary command builder.
+func TestSSHCommandsMuxOptions(t *testing.T) {
+	dest := target.Destination{User: "u", Host: "h", Path: "/d"}
+	opts := []string{"-o", "ControlMaster=no", "-o", "ControlPath=/tmp/catsync-1/m"}
+	want := []string{"ssh", "-6", "-p", "2222", "-o", "ControlMaster=no", "-o", "ControlPath=/tmp/catsync-1/m", "u@h"}
+	builders := map[string]func() ([]string, error){
+		"manifest": func() ([]string, error) { return ManifestCommandProgPort("ssh", dest, true, 2222, opts...) },
+		"source":   func() ([]string, error) { return SourceManifestCommandProgPort("ssh", dest, true, 2222, opts...) },
+		"mkdir": func() ([]string, error) {
+			return MkdirCommandProgPort("ssh", dest, true, 2222, []string{"/d/x"}, opts...)
+		},
+		"ensure": func() ([]string, error) { return EnsureDirCommandProgPort("ssh", dest, true, 2222, "/d", opts...) },
+	}
+	for name, build := range builders {
+		argv, err := build()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(argv) != len(want)+1 || fmt.Sprint(argv[:len(want)]) != fmt.Sprint(want) {
+			t.Errorf("%s argv = %q, want %q plus the remote script", name, argv, want)
+		}
+	}
+	for _, bad := range [][]string{{""}, {"-o", "a\x00b"}} {
+		if _, err := ManifestCommandProgPort("ssh", dest, false, 0, bad...); err == nil {
+			t.Errorf("option %q accepted, want error", bad)
+		}
+	}
+}
+
 func TestManifestCommandProgRejectsEmptyProgram(t *testing.T) {
 	if _, err := ManifestCommandProg("", target.Destination{Host: "h", Path: "/d"}, false); err == nil {
 		t.Error("empty program accepted, want error")

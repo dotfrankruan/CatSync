@@ -22,6 +22,7 @@ import (
 	"github.com/dotfrankruan/CatSync/internal/planner"
 	"github.com/dotfrankruan/CatSync/internal/process"
 	"github.com/dotfrankruan/CatSync/internal/rsh"
+	"github.com/dotfrankruan/CatSync/internal/sshmux"
 	"github.com/dotfrankruan/CatSync/internal/state"
 	"github.com/dotfrankruan/CatSync/internal/target"
 )
@@ -183,13 +184,13 @@ func (r sshRemote) EnsureDestRoot(ctx context.Context) error {
 		return errors.New("executor: destination root is only ensured during execution")
 	}
 	dest, ipv6 := r.e.manifestDestTarget()
-	argv, err := discovery.EnsureDirCommandProgPort(r.e.progs.ssh(), dest, ipv6, r.e.sshPort(), dest.Path)
+	argv, err := discovery.EnsureDirCommandProgPort(r.e.progs.ssh(), dest, ipv6, r.e.sshPort(), dest.Path, r.e.auxSSHOptions(dest)...)
 	if err != nil {
 		return err
 	}
 	var stderr strings.Builder
 	if err := r.e.withConnection(func() error {
-		return process.Run(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: r.e.cfg.Env, Stderr: &stderr})
+		return r.e.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: r.e.cfg.Env, Stderr: &stderr})
 	}); err != nil {
 		detail := strings.TrimSpace(stderr.String())
 		if detail != "" {
@@ -428,6 +429,9 @@ func (e *Executor) sshSFTPConfig() multistream.SFTPConfig {
 		OnSession: func(delta int) {
 			e.progressConnDelta(delta)
 		},
+		StreamSSHOptions: e.streamSSHOptions(),
+		AuxSSHOptions:    e.auxSSHOptions(e.destTarget()),
+		RunAux:           e.mux.Run,
 	}
 }
 
@@ -474,6 +478,7 @@ func (e *Executor) ensureRemote(ctx context.Context) (remoteOps, error) {
 			return nil, err
 		}
 		e.remote = sshRemote{e: e}
+		e.startSSHMux(ctx)
 		return e.remote, nil
 	case "daemon":
 	default:
@@ -533,8 +538,10 @@ func (e *Executor) effectiveIPv6() bool {
 	return e.cfg.IPv6
 }
 
-// closeRemote shuts the daemon session down and forgets it.
+// closeRemote stops the ssh multiplexing master, shuts the daemon session
+// down, and forgets both.
 func (e *Executor) closeRemote(ctx context.Context) {
+	e.closeSSHMux(ctx)
 	if e.rshAgent != nil {
 		e.rshAgent.Close()
 		e.rshAgent = nil
@@ -782,6 +789,9 @@ func (c *Config) validateTransportConfig() error {
 	case "", "ssh", "daemon":
 	default:
 		return fmt.Errorf("%w: unknown transport %q", ErrInvalidConfig, c.Transport)
+	}
+	if c.SSHMux != "" && !sshmux.ValidMode(c.SSHMux) {
+		return fmt.Errorf("%w: unknown ssh multiplexing mode %q", ErrInvalidConfig, c.SSHMux)
 	}
 	if c.DaemonPort < 0 || c.DaemonPort > 65535 {
 		return fmt.Errorf("%w: daemon port %d is outside 0..65535", ErrInvalidConfig, c.DaemonPort)

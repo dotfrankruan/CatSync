@@ -109,7 +109,7 @@ required for the default transport.
 
 | Mode | Flag | Data path | Notes |
 | --- | --- | --- | --- |
-| **SSH** (default) | — | system `ssh` / SFTP | Works with any SSH setup; one connection per data stream. |
+| **SSH** (default) | — | system `ssh` / SFTP | Works with any SSH setup; one connection per data stream, plus one shared connection for short remote commands (`--ssh-mux off` disables sharing). |
 | **Daemon TCP** | `--transport daemon` | pinned mTLS over TCP | One SSH bootstrap; the authenticated data channel can outlive it. |
 | **Daemon QUIC** | `--transport daemon --daemon-transport quic` | pinned QUIC TLS 1.3 | Experimental; one UDP connection, multiplexed streams, no 0-RTT. |
 | **Daemon SSH-forward** | `--transport daemon --daemon-bootstrap ssh-forward` | mTLS inside an SSH tunnel | The tunnel is required for the whole transfer. |
@@ -158,6 +158,7 @@ SSH bootstrap
 - **Crash-aware state.** Run state is written atomically; checkpoints are validated before resume; advisory destination locks are released by the kernel after a crash.
 - **Verification is a gate.** The default `auto` policy checks size first, then SHA-256 when the remote side has a hashing tool. Strict `--verify sha256` fails instead of falling back.
 - **No long-lived secrets.** Daemon identities, TLS session tickets, and their keys exist only in memory for one run. There is no persistent certificate, token, or session key, and a ticket from one run never resumes against another.
+- **Short-lived shared SSH connection.** On Unix, short remote commands share one private OpenSSH master per run. Like an `ssh-agent` socket, its socket lets processes of your own user (and root) use the authenticated connection while it exists: for the run, plus at most 60 seconds if CatSync is killed with SIGKILL. Other users cannot reach it. `--ssh-mux off` disables it; a `ControlPath` in your `ssh_config` is used as configured instead. See [SSH connection sharing](docs/usage.md#ssh-connection-sharing).
 
 ## 🔄 Resume an interrupted transfer
 

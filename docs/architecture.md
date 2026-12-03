@@ -26,6 +26,7 @@ one-shot `catsyncd` and pinned mutual TLS.
 | `internal/executor` | Runs stages, tracks progress, resume, and verification. |
 | `internal/state` | Atomic run/task persistence and advisory destination locks. |
 | `internal/daemon` | Optional bootstrap, pinned TLS/QUIC data plane, RPC/SFTP/EXEC. |
+| `internal/sshmux` | Per-run private OpenSSH multiplexing master for short ssh commands (Unix). |
 
 ## Planning and ownership
 
@@ -289,6 +290,76 @@ mechanism.
 
 See [ssh-handoff.svg](assets/ssh-handoff.svg).
 
+## SSH connections
+
+With the SSH transport, CatSync starts two kinds of `ssh` process:
+
+| Kind | Examples | Multiplexing (`--ssh-mux auto`, Unix) |
+| --- | --- | --- |
+| Data streams | `ssh -s sftp` sessions, rsync `-e ssh` | Always opt out: `-o ControlMaster=no -o ControlPath=none` |
+| Short commands | manifest, `mkdir -p`, root check, `touch`, `test -ef`, identity, SHA-256 | Through the run's master: `-o ControlMaster=no -o ControlPath=<private socket>` |
+
+`startSSHMux` runs once from `ensureRemote`, before planning. It first runs
+`ssh -G` (no connection). If that fails, or if `ssh_config` already sets a
+`ControlPath` for the host, the run's effective mode becomes `off`: no master
+and no multiplexing option on any command, so a user's own master (MFA,
+bastions) keeps working as before. Otherwise it starts the master
+(`ControlMaster=yes`, `-N -f`, `ControlPersist=60`, `ServerAlive*`, and
+`ConnectTimeout=30` only when `ssh -G` reports none), so authentication happens
+once and before progress output. `closeRemote`, which every entry point defers,
+sends `ssh -O exit` and removes the 0700 control directory under `/tmp`. The
+master is started with `os/exec`, not `process.Run`: `ssh -f` leaves the
+process group after authenticating, and the group cleanup in `process.Run`
+would race that step and could kill a ProxyCommand helper the master still
+needs.
+
+Every short command runs through `sshmux.Master.Run`:
+
+- A gate allows two mux clients at a time (`DefaultMaxClients`), so the
+  master's connection stays within common sshd `MaxSessions` values.
+- OpenSSH's mux client already connects directly when the socket is gone or
+  the master answers a session request with a failure (what `MaxSessions`
+  causes: "mux_client_request_session: session request failed: Session open
+  refused by peer"). `Run` lowers the gate by one per refusal and stops using
+  the master when even one session is refused.
+- Some mux failures are fatal in OpenSSH (exit 255 after "write packet",
+  "send fds failed", or a master that dies mid-session with nothing on
+  stderr). `Run` retries such a command once with `ControlPath=none` when it
+  wrote no stdout and no stderr other than mux messages; with empty stderr it
+  also requires the socket to have stopped answering. Every command routed
+  through `Run` is idempotent or read-only.
+- Mux messages are filtered out of the stderr callers see, so error text and
+  authentication classification see the real error. A "Control socket
+  connect" message marks the master dead, and later commands go direct
+  without trying the socket.
+- A keepalive goroutine connects to the socket every 20 seconds and reads the
+  master's hello. Any mux client counts as activity for OpenSSH, so this keeps
+  the 60-second `ControlPersist` from expiring during long data stages, and a
+  refused connection marks the master dead.
+
+Signals: `signalContext` handles SIGINT, SIGTERM, and SIGHUP (unless SIGHUP is
+ignored, as under `nohup`). The first cancels the run, so the deferred cleanup
+runs. A second one calls `sshmux.CloseAllNow` (a 2-second bounded
+`ssh -O exit` and directory removal for every registered master) and then
+re-raises the signal with its default action. After SIGKILL nothing runs: the
+master exits within `ControlPersist` (60 s) once the keepalive stops, and the
+next master start removes control directories whose socket refuses
+connections, or that have no socket and are over an hour old.
+
+Data streams opt out because multiplexed channels share one TCP congestion
+window and per-connection SSH windows. The master's `ServerAlive` settings make
+a master with a dead TCP connection exit within about 45 seconds; commands
+waiting on it then connect directly. `plan` and `sync --dry-run` start no
+master. The daemon transport also starts none: its short operations are RPCs,
+and its bootstrap `ssh` is unchanged so the detached handoff and `ssh-forward`
+tunnel behave as before. The setting is per invocation and is not part of run
+state.
+
+The control socket gives any process of the same user (and root) the
+authenticated connection for the run's duration, the same exposure as an
+`ssh-agent` socket. The 0700 directory, checked for owner, mode, and type,
+keeps other users out.
+
 ## Progress and verification
 
 Progress aggregates successful write-byte deltas from all active backends.
@@ -313,7 +384,10 @@ records; CatSync never downloads files just to hash them.
 
 - `CATSYNC_SSH` and `CATSYNC_RSYNC` replace programs for diagnostics/tests.
   `CATSYNC_SSH` must be a single whitespace-free token.
-- An explicit `--port` is recorded and applied to every SSH/SFTP/rsync path.
+- An explicit `--port` is recorded and applied to every SSH/SFTP/rsync path,
+  including the multiplexing master and `ssh -O exit`.
+- SSH connection sharing is Unix-only; Windows builds never add
+  `ControlMaster`/`ControlPath` options.
 - The source is not a snapshot. A file changed between checks fails its task.
 - `copy` does not transfer symlinks/special files; `sync` may delegate them to
   the final rsync pass.

@@ -241,6 +241,9 @@ func runStateCommand(name string, args []string, stdout, stderr io.Writer) int {
 		// the recorded value.
 		fs.IntVar(&opts.Jobs, "jobs", 0, "override the recorded parallel transfer jobs (0 keeps it)")
 		fs.IntVar(&opts.Streams, "streams", 0, "override the recorded parallel streams per job (0 keeps it)")
+		// Connection sharing is a per-invocation setting, never recorded
+		// in run state, so resume takes it like a new run does.
+		opts.bindSSHMuxFlag(fs)
 		opts.bindDaemonFlags(fs)
 	}
 	operands, code, ok := splitArgs(fs, args)
@@ -253,6 +256,10 @@ func runStateCommand(name string, args []string, stdout, stderr io.Writer) int {
 		return ExitUsage
 	}
 	if name == "resume" {
+		if err := opts.validateSSHMux(); err != nil {
+			fmt.Fprintf(stderr, "catsync: resume: %v\n", err)
+			return ExitUsage
+		}
 		if err := opts.validateDaemonFlags(); err != nil {
 			fmt.Fprintf(stderr, "catsync: resume: %v\n", err)
 			return ExitUsage
@@ -321,7 +328,8 @@ func stateUsage(name string) string {
 Without a run identifier the latest resumable run in the state directory is
 used. Resume accepts --jobs and --streams to change the parallelism of the
 resumed run: the chunk plan, temporary path, and checkpoint are independent
-of it, so already-transferred chunks are never re-sent. Other options are not
+of it, so already-transferred chunks are never re-sent. --ssh-mux applies to
+this invocation only (it is not recorded in the run). Other options are not
 accepted because the run's recorded strategy is authoritative. Options may appear before, between, or after the run identifier, for
 example "catsync %s --state-dir DIR RUN_ID" and
 "catsync %s RUN_ID --state-dir DIR" are equivalent.

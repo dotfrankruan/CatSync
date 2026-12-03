@@ -17,6 +17,10 @@ func TestRsyncTransport(t *testing.T) {
 	if got := (SSH{IPv6: true, Port: 2222}).RsyncTransport(); got != "ssh -6 -p 2222" {
 		t.Errorf("IPv6 custom-port transport = %q, want ssh -6 -p 2222", got)
 	}
+	optOut := []string{"-o", "ControlMaster=no", "-o", "ControlPath=none"}
+	if got, want := (SSH{IPv6: true, Port: 2222, Options: optOut}).RsyncTransport(), "ssh -6 -p 2222 -o ControlMaster=no -o ControlPath=none"; got != want {
+		t.Errorf("transport with options = %q, want %q", got, want)
+	}
 }
 
 func TestValidateDestination(t *testing.T) {
@@ -110,6 +114,14 @@ func TestValidateTransport(t *testing.T) {
 	for _, bad := range []string{"/opt/a b/ssh", "ssh\t-x", "ssh\nx", "-ssh", "a\x00b"} {
 		if err := (SSH{Program: bad}).ValidateTransport(); err == nil {
 			t.Errorf("ValidateTransport(%q) = nil, want error", bad)
+		}
+	}
+	if err := (SSH{Options: []string{"-o", "ControlPath=none"}}).ValidateTransport(); err != nil {
+		t.Errorf("ValidateTransport(opt-out options) = %v, want nil", err)
+	}
+	for _, bad := range [][]string{{""}, {"-o", "ControlPath=/a b"}, {"-o\tx"}} {
+		if err := (SSH{Options: bad}).ValidateTransport(); err == nil {
+			t.Errorf("ValidateTransport options %q = nil, want error", bad)
 		}
 	}
 	for _, port := range []int{-1, 65536} {

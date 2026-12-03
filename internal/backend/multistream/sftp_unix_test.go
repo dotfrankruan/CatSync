@@ -449,6 +449,32 @@ func TestSFTPCommandCustomPort(t *testing.T) {
 	}
 }
 
+// TestSFTPCommandStreamOptions: the multiplexing opt-out lands after -6/-p
+// and before -T, and the auxiliary options never reach a data session.
+func TestSFTPCommandStreamOptions(t *testing.T) {
+	cfg := SFTPConfig{
+		Dest: target.Destination{User: "alice", Host: "example.com", Path: "/data"}, IPv6: true, Port: 2222,
+		StreamSSHOptions: []string{"-o", "ControlMaster=no", "-o", "ControlPath=none"},
+		AuxSSHOptions:    []string{"-o", "ControlMaster=no", "-o", "ControlPath=/tmp/catsync-1/m"},
+	}
+	argv, err := cfg.Command()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"ssh", "-6", "-p", "2222", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-T", "-s", "alice@example.com", "sftp"}
+	if fmt.Sprint(argv) != fmt.Sprint(want) {
+		t.Errorf("argv = %v, want %v", argv, want)
+	}
+	aux, err := sshCommandArgv(cfg, []string{"touch", "-m", "-d", "@1", "'/data/x'"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAux := []string{"ssh", "-6", "-p", "2222", "-o", "ControlMaster=no", "-o", "ControlPath=/tmp/catsync-1/m", "-T", "alice@example.com", "touch", "-m", "-d", "@1", "'/data/x'"}
+	if fmt.Sprint(aux) != fmt.Sprint(wantAux) {
+		t.Errorf("aux argv = %v, want %v", aux, wantAux)
+	}
+}
+
 // TestSFTPCommandNeverCarriesPath: the remote path must never leak into the
 // connection arguments.
 func TestSFTPCommandNeverCarriesPath(t *testing.T) {

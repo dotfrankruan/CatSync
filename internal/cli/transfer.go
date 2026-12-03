@@ -33,6 +33,7 @@ func (o *Options) executorConfig(transfer target.Transfer, stdout, stderr io.Wri
 		Fresh:              o.Fresh,
 		IPv6:               o.IPv6,
 		Port:               o.Port,
+		SSHMux:             o.SSHMux,
 		Verify:             o.Verify,
 		Jobs:               o.Jobs,
 		Streams:            o.Streams,
@@ -235,6 +236,7 @@ func runResume(ctx context.Context, opts *Options, id string, stdout, stderr io.
 		// Concurrency overrides: zero keeps the run's recorded values.
 		Jobs:               opts.Jobs,
 		Streams:            opts.Streams,
+		SSHMux:             opts.SSHMux,
 		Stdout:             execOut,
 		Stderr:             stderr,
 		Progress:           progressEnabled(opts.Progress, opts.Quiet, stderr),

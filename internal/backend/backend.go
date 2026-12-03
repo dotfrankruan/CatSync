@@ -69,10 +69,16 @@ type SSH struct {
 	// token of rsync's -e value and is therefore restricted by
 	// ValidateTransport to a single whitespace-free token.
 	Program string
+	// Options are extra ssh options appended to rsync's -e value after
+	// -p (the connection-multiplexing opt-out for data streams). They are
+	// CatSync constants; ValidateTransport rejects tokens rsync's
+	// whitespace splitting could not carry.
+	Options []string
 }
 
 // RsyncTransport renders the rsync -e (remote shell) value: the transport
-// program ("ssh" by default) plus " -6" when IPv6 is requested. The value
+// program ("ssh" by default), " -6" when IPv6 is requested, " -p N" for an
+// explicit port, then Options. The value
 // is a fixed token sequence chosen by CatSync, never file or destination
 // data; Program is vetted by ValidateTransport so rsync's whitespace
 // splitting of the transport command cannot be influenced by operands.
@@ -88,6 +94,9 @@ func (s SSH) RsyncTransport() string {
 	if s.Port != 0 {
 		transport += " -p " + strconv.Itoa(s.Port)
 	}
+	if len(s.Options) > 0 {
+		transport += " " + strings.Join(s.Options, " ")
+	}
 	return transport
 }
 
@@ -100,6 +109,13 @@ func (s SSH) RsyncTransport() string {
 func (s SSH) ValidateTransport() error {
 	if s.Port < 0 || s.Port > 65535 {
 		return fmt.Errorf("backend: ssh port %d is outside 1..65535", s.Port)
+	}
+	for _, o := range s.Options {
+		if o == "" || strings.ContainsFunc(o, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsControl(r)
+		}) {
+			return fmt.Errorf("backend: ssh option %q is empty or contains whitespace or control characters, which rsync's -e value cannot represent", o)
+		}
 	}
 	prog := s.Program
 	if prog == "" {
