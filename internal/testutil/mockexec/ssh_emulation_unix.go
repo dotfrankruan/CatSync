@@ -7,12 +7,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -99,6 +97,13 @@ const EnvSFTPTrackLog = "MOCKEXEC_SFTP_TRACK_LOG"
 // a pool's concurrent background dials overlap in time.
 const EnvSFTPDialDelayMS = "MOCKEXEC_SFTP_DIAL_DELAY_MS"
 
+// EnvSFTPHoldFrom makes every SFTP subsystem invocation from the Nth on
+// (counted per EnvRecordDir under a file lock, so concurrent dials count
+// exactly) stay in its login until it is signalled. The pool then cannot
+// finish ramping on any machine speed, so a test can interrupt mid-ramp
+// deterministically.
+const EnvSFTPHoldFrom = "MOCKEXEC_SFTP_HOLD_FROM"
+
 // EnvSSHLoginLog appends "start <pid>"/"end <pid>" lines (the track_log
 // format) around every emulated login: an SFTP session from its start until
 // it answers the handshake (after EnvSFTPDialDelayMS), and a controlled
@@ -106,6 +111,8 @@ const EnvSFTPDialDelayMS = "MOCKEXEC_SFTP_DIAL_DELAY_MS"
 // run, after EnvSSHHelperDelayMS, unless it runs as a session on an
 // emulated multiplexing master, which is no login. Tests merge it with
 // rsync's track_log to measure the logins a run has in progress at once.
+// Every logged "start" gets its "end", also for a login aborted by SIGTERM
+// or SIGINT (see loginSpan).
 const EnvSSHLoginLog = "MOCKEXEC_SSH_LOGIN_LOG"
 
 // EnvSSHHelperDelayMS makes every emulated helper command wait this many
@@ -190,8 +197,9 @@ optionsDone:
 		// login (a refused session that fell back to a direct connection
 		// does).
 		if login := os.Getenv(EnvSSHLoginLog); login != "" && !servedByMaster {
-			appendLine(login, "start")
-			defer appendLine(login, "end")
+			span := beginLogin(login)
+			span.dieOnSignal()
+			defer span.end()
 		}
 		if ms := envPositive(EnvSSHHelperDelayMS); ms > 0 {
 			time.Sleep(time.Duration(ms) * time.Millisecond)
@@ -210,28 +218,31 @@ optionsDone:
 			appendLine(log, "start")
 			defer appendLine(log, "end")
 		}
-		login := os.Getenv(EnvSSHLoginLog)
-		if login != "" {
-			appendLine(login, "start")
+		// The login: from here until the SFTP handshake can be answered.
+		// A dial aborted meanwhile (SIGTERM) still records the end of its
+		// login, however late in the login the signal lands.
+		span := beginLogin(os.Getenv(EnvSSHLoginLog))
+		if holdThisSFTPSession() {
+			// Never answer the handshake; leave only when the dial is
+			// aborted.
+			<-span.sigs
+			span.end()
+			return 143, true
 		}
 		if ms := envPositive(EnvSFTPDialDelayMS); ms > 0 {
 			// The login cost: the process is alive (and tracked) but has
-			// not answered the SFTP handshake yet. A dial aborted meanwhile
-			// (SIGTERM) still records the end of its login.
-			sigs := make(chan os.Signal, 1)
-			signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
+			// not answered the SFTP handshake yet.
 			select {
 			case <-time.After(time.Duration(ms) * time.Millisecond):
-				signal.Stop(sigs)
-			case <-sigs:
-				if login != "" {
-					appendLine(login, "end")
-				}
+			case <-span.sigs:
+				span.end()
 				return 143, true
 			}
 		}
-		if login != "" {
-			appendLine(login, "end")
+		span.end()
+		if span.pending() {
+			// Aborted just as the login finished.
+			return 143, true
 		}
 		if os.Getenv(EnvSFTPNoExt) != "" {
 			return serveInMemNoExt(), true

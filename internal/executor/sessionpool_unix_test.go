@@ -436,7 +436,13 @@ func TestNativeLargeInterruptWhileRampingIsQuiet(t *testing.T) {
 	cfg := h.configNative()
 	cfg.Verify = state.VerifyNone
 	cfg.Jobs, cfg.Streams = 4, 4
-	cfg.Env = h.nativeEnv(mockexec.EnvSFTPDialDelayMS + "=60")
+	pool := nativePoolSessions(len(names), cfg.Jobs, cfg.Streams)
+	// Hold every SFTP login from the (pool/2+3)-th on until it is aborted,
+	// so the pool can never finish ramping: on a fast runner a fixed dial
+	// delay let all sessions come up before the first chunk was durable.
+	// The +3 leaves room for SFTP invocations that are not pool sessions.
+	cfg.Env = h.nativeEnv(mockexec.EnvSFTPDialDelayMS+"=60",
+		fmt.Sprintf("%s=%d", mockexec.EnvSFTPHoldFrom, pool/2+3))
 	stderr := &syncBuffer{}
 	cfg.Stderr = stderr
 	ctx, cancel := context.WithCancel(context.Background())
@@ -447,7 +453,6 @@ func TestNativeLargeInterruptWhileRampingIsQuiet(t *testing.T) {
 		ready, readyAtCancel int
 		cancelled            bool
 	)
-	pool := nativePoolSessions(len(names), cfg.Jobs, cfg.Streams)
 	hook := func(stage string, ev multistream.SessionEvent) {
 		mu.Lock()
 		defer mu.Unlock()
