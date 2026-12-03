@@ -5,6 +5,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -95,8 +96,18 @@ func TestRunAuxLoginSlotOnlyForDirectLogins(t *testing.T) {
 //   - helpers served by the master take no login slot, so the logins in
 //     progress (SFTP logins, rsync batches, direct helpers) stay within the
 //     run-wide limit.
+//
+// The last point is a hard bound only for logins CatSync gates, which here
+// is all of them: no MaxSessions refusal and a live master mean no ssh
+// connects directly inside a mux attempt, and rsyncLoginHold is set past
+// the test's length, so an rsync batch (whose mock prints no progress)
+// holds its slot until it exits however slow the runner is. With the
+// default 3 s hold a batch slower than that would legitimately count past
+// the limit (the documented rsync heuristic), which this test must not
+// fail on.
 func TestOverlapWithSSHMuxAuto(t *testing.T) {
 	requireSFTPServer(t)
+	setRsyncLoginHold(t, time.Hour)
 	mux := newMuxEnv(t)
 	h := newHarness(t)
 	run := craftOverlapRun(t, h, 4, 6, 2, 3, 4)
@@ -131,8 +142,10 @@ func TestOverlapWithSSHMuxAuto(t *testing.T) {
 	if peak > limit {
 		t.Errorf("limiter peak = %d, over the limit %d", peak, limit)
 	}
+	requireBalancedLoginLog(t, track)
 	if got := maxObservedConcurrency(t, track); got > limit {
 		t.Errorf("logins in progress at once = %d, over the limit %d", got, limit)
+		logLoginLog(t, track)
 	}
 	k := classifySSH(h.invocations())
 	if len(k.master) != 1 {
@@ -188,6 +201,43 @@ func TestOverlapWithSSHMuxAuto(t *testing.T) {
 		h.requireSameFile("big-" + string(rune('0'+i)) + ".bin")
 	}
 	mux.assertCleanedUp()
+}
+
+// requireBalancedLoginLog fails the test when a process in a login log
+// (mockexec.EnvSSHLoginLog merged with rsync's track_log) logged a "start"
+// without an "end" or the other way round. maxObservedConcurrency would
+// count such a process as logging in for the rest of the run and report a
+// concurrency the limiter never allowed.
+func requireBalancedLoginLog(t *testing.T, path string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read login log: %v", err)
+	}
+	open := map[string]int{}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		event, pid, _ := strings.Cut(line, " ")
+		switch event {
+		case "start":
+			open[pid]++
+		case "end":
+			open[pid]--
+		}
+	}
+	for pid, n := range open {
+		if n != 0 {
+			t.Errorf("login log: process %s has %+d unmatched start line(s)", pid, n)
+		}
+	}
+	if t.Failed() {
+		logLoginLog(t, path)
+	}
+}
+
+func logLoginLog(t *testing.T, path string) {
+	t.Helper()
+	data, _ := os.ReadFile(path)
+	t.Logf("login log:\n%s", data)
 }
 
 // TestOverlapWithUserControlMaster: ssh -G shows the user's own
