@@ -311,6 +311,11 @@ type Client struct {
 	sshDetachCh chan struct{}
 	heartbeat   time.Duration
 	timing      *timingRecorder
+
+	// testHookQUICRequestWritten, when set by an in-package test, runs after
+	// a QUIC CONTROL request is fully written and before its write side is
+	// closed. Tests use it to force the server's STOP_SENDING to arrive first.
+	testHookQUICRequestWritten func(*quic.Stream)
 }
 
 // Bootstrap performs the full handshake and returns a ready client.
