@@ -80,9 +80,9 @@ brew install catsync
 
 ```bash
 # macOS Apple silicon; replace the platform suffix as needed
-curl -LO https://github.com/dotfrankruan/CatSync/releases/download/v0.2.0/catsync_v0.2.0_darwin_arm64.tar.gz
-tar -xzf catsync_v0.2.0_darwin_arm64.tar.gz
-install -m 0755 catsync_v0.2.0_darwin_arm64/catsync ~/.local/bin/catsync
+curl -LO https://github.com/dotfrankruan/CatSync/releases/download/v0.3.0/catsync_v0.3.0_darwin_arm64.tar.gz
+tar -xzf catsync_v0.3.0_darwin_arm64.tar.gz
+install -m 0755 catsync_v0.3.0_darwin_arm64/catsync ~/.local/bin/catsync
 ```
 
 From source:
@@ -196,6 +196,7 @@ Start at the [documentation index](docs/README.md), or jump straight in:
 | 🏗️ [Architecture](docs/architecture.md) | Transfer stages, checkpoints, state model, and SSH lifecycle handoff. |
 | 📊 [Benchmarks](docs/benchmark.md) | Measured transport performance, real SSH handoff tests, and limitations. |
 | 🚀 [Releasing](docs/releasing.md) | Tagging, release archives, and Homebrew. |
+| 📝 [Changelog](CHANGELOG.md) | What changed in each release. |
 | 📄 [Third-party notices](third_party/) | Licenses of linked Go modules. |
 
 ## ⚠️ Current limitations
