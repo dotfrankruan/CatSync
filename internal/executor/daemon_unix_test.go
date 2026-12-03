@@ -427,15 +427,22 @@ func interruptOnceRunning(cancel context.CancelFunc, delay time.Duration) func(*
 	return func(e *Executor) {
 		save := e.saveFn
 		var once sync.Once
-		e.saveFn = func(r *state.Run) error {
-			err := save(r)
+		e.saveFn = func(r *state.Run) func() error {
+			wait := save(r)
+			running := false
 			for i := range r.Tasks {
 				if r.Tasks[i].Status == state.StatusRunning {
-					once.Do(func() { time.AfterFunc(delay, cancel) })
+					running = true
 					break
 				}
 			}
-			return err
+			return func() error {
+				err := wait()
+				if running {
+					once.Do(func() { time.AfterFunc(delay, cancel) })
+				}
+				return err
+			}
 		}
 	}
 }

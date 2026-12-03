@@ -132,7 +132,7 @@ func TestSourceMutationDetection(t *testing.T) {
 	e.run = &state.Run{Source: state.Source{Path: cfg.SourceDir}}
 	// These tests exercise mutation detection, not persistence: stub the
 	// save so task transitions do not depend on a complete run document.
-	e.saveFn = func(*state.Run) error { return nil }
+	e.saveFn = func(*state.Run) func() error { return func() error { return nil } }
 
 	write := func(content string) {
 		t.Helper()
@@ -180,7 +180,7 @@ func TestRecheckAfterCatchesMidTransferChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.run = &state.Run{Source: state.Source{Path: cfg.SourceDir}}
-	e.saveFn = func(*state.Run) error { return nil }
+	e.saveFn = func(*state.Run) func() error { return func() error { return nil } }
 	p := filepath.Join(cfg.SourceDir, "f.txt")
 	if err := os.WriteFile(p, []byte("v1"), 0o644); err != nil {
 		t.Fatal(err)
@@ -317,7 +317,7 @@ func TestRevertToPendingMutatesOnlyRunningTasks(t *testing.T) {
 		{Path: "c.txt", Status: state.StatusFailed, Attempts: 2, Error: "boom"},
 	}
 	saves := 0
-	e.saveFn = func(*state.Run) error { saves++; return nil }
+	e.saveFn = func(*state.Run) func() error { saves++; return func() error { return nil } }
 
 	if err := e.revertToPending(tasks, "cancelled: safe to resume"); err != nil {
 		t.Fatalf("revertToPending: %v", err)
@@ -357,12 +357,12 @@ func TestRevertToPendingSaveFailureRollsBack(t *testing.T) {
 	injected := errors.New("injected persistence failure")
 	saves := 0
 	var observed []state.Status
-	e.saveFn = func(*state.Run) error {
+	e.saveFn = func(*state.Run) func() error {
 		saves++
 		// The single batch save must observe the fully reverted batch:
-		// mutation and persistence happen in one critical section.
+		// mutation and staging happen in one critical section.
 		observed = []state.Status{tasks[0].Status, tasks[1].Status, tasks[2].Status}
-		return injected
+		return func() error { return injected }
 	}
 
 	err = e.revertToPending(tasks, "cancelled: safe to resume")

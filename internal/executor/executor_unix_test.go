@@ -1569,18 +1569,20 @@ func TestSyncTinyThresholdNative(t *testing.T) {
 	}
 }
 
-// failSavesFrom replaces the executor's save function with one that fails
-// from the given 1-based call onward, simulating a full disk or an
-// unwritable state directory after the plan was persisted.
+// failSavesFrom wraps the executor's save function (the run's journal) so
+// that it fails from the given 1-based call onward, simulating a full disk
+// or an unwritable state directory after the plan was persisted. A failing
+// call stages nothing, so the journal on disk holds exactly the saves that
+// succeeded.
 func failSavesFrom(e *Executor, call int) {
 	count := 0
-	store := e.store
-	e.saveFn = func(r *state.Run) error {
+	orig := e.saveFn
+	e.saveFn = func(r *state.Run) func() error {
 		count++
 		if count >= call {
-			return errors.New("injected persistence failure")
+			return func() error { return errors.New("injected persistence failure") }
 		}
-		return store.Save(r)
+		return orig(r)
 	}
 }
 
@@ -2672,7 +2674,7 @@ func TestNativeBatchRunningIntentSavedOnce(t *testing.T) {
 	var snapshots [][]state.Status
 	run, err := syncWith(context.Background(), cfg, func(e *Executor) {
 		orig := e.saveFn
-		e.saveFn = func(r *state.Run) error {
+		e.saveFn = func(r *state.Run) func() error {
 			snap := make([]state.Status, len(r.Tasks))
 			for i := range r.Tasks {
 				snap[i] = r.Tasks[i].Status
@@ -2742,7 +2744,7 @@ func TestNativeStageCancellationDuringBatchPreparation(t *testing.T) {
 	var once sync.Once
 	run, err := syncWith(ctx, cfg, func(e *Executor) {
 		orig := e.saveFn
-		e.saveFn = func(r *state.Run) error {
+		e.saveFn = func(r *state.Run) func() error {
 			running := false
 			for i := range r.Tasks {
 				if r.Tasks[i].Status == state.StatusRunning {
@@ -2752,12 +2754,17 @@ func TestNativeStageCancellationDuringBatchPreparation(t *testing.T) {
 			mu.Lock()
 			saves++
 			mu.Unlock()
-			if running {
+			wait := orig(r)
+			if !running {
+				return wait
+			}
+			return func() error {
+				err := wait()
 				// The batch's running intent just became durable: cancel
 				// now, between the save and the rsync launch.
 				once.Do(cancel)
+				return err
 			}
-			return orig(r)
 		}
 	})
 	if run == nil {
@@ -2924,7 +2931,7 @@ func TestNativeStageCancellationRevertSaveFailure(t *testing.T) {
 	var once sync.Once
 	run, err := syncWith(ctx, cfg, func(e *Executor) {
 		orig := e.saveFn
-		e.saveFn = func(r *state.Run) error {
+		e.saveFn = func(r *state.Run) func() error {
 			running := false
 			for i := range r.Tasks {
 				if r.Tasks[i].Status == state.StatusRunning {
@@ -2936,15 +2943,19 @@ func TestNativeStageCancellationRevertSaveFailure(t *testing.T) {
 			n := saves
 			mu.Unlock()
 			if running {
-				// The batch's running intent just became durable: cancel
-				// now, between the save and the rsync launch.
-				once.Do(cancel)
-				return orig(r)
+				wait := orig(r)
+				return func() error {
+					err := wait()
+					// The batch's running intent just became durable:
+					// cancel now, between the save and the rsync launch.
+					once.Do(cancel)
+					return err
+				}
 			}
 			if n == 3 {
 				// Save #3 is the cancelled batch's revert to pending:
 				// inject the persistence failure exactly there.
-				return errors.New("injected persistence failure")
+				return func() error { return errors.New("injected persistence failure") }
 			}
 			return orig(r)
 		}

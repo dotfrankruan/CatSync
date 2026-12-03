@@ -329,15 +329,26 @@ type Executor struct {
 	progress *progressui.Reporter
 
 	// run is the active run document. runMu serializes task transitions
-	// and saves so concurrent native workers never corrupt the document.
+	// and the staging of saves so concurrent native workers never corrupt
+	// the document.
 	run   *state.Run
 	runMu sync.Mutex
 
-	// saveFn persists the run; it defaults to the store and is replaced in
+	// saveFn stages the run for persistence. It is called with runMu held
+	// and returns a function that blocks until the staged state is durable;
+	// callers run that wait with runMu released, so saves arriving together
+	// from concurrent workers and stages share one journal write and fsync
+	// (group commit). It defaults to the run's journal and is replaced in
 	// tests to inject persistence failures. A failed save is always
 	// propagated to the caller and never silently swallowed when it could
 	// affect correctness or resumability.
-	saveFn func(*state.Run) error
+	saveFn func(*state.Run) func() error
+	// journal is the run's incremental persister, opened by the first save
+	// and closed (compacted to a single snapshot) before the destination
+	// lock is released. Guarded by runMu.
+	journal *state.Journal
+	// skipJournalClose, set by tests, leaves the journal as a crash would.
+	skipJournalClose bool
 
 	// finalWarnings are emitted only after a successful run is durably
 	// completed, so a verification downgrade cannot be lost among transfer
@@ -398,7 +409,7 @@ func newExecutor(cfg Config) (*Executor, error) {
 		stdout: cfg.Stdout,
 		stderr: cfg.Stderr,
 	}
-	e.saveFn = store.Save
+	e.saveFn = e.journalStage
 	if e.stdout == nil {
 		e.stdout = io.Discard
 	}
@@ -606,32 +617,75 @@ func (e *Executor) lockDestination(dest state.Destination) (*state.Lock, error) 
 	return lock, nil
 }
 
-// saveRunLocked persists the run; the caller must hold runMu.
-func (e *Executor) saveRunLocked() error {
-	if err := e.saveFn(e.run); err != nil {
-		return fmt.Errorf("executor: save run %s: %w", e.run.ID, err)
+// journalStage is the default saveFn: it stages the run in the run's
+// journal, opening the journal on first use. The caller holds runMu.
+func (e *Executor) journalStage(r *state.Run) func() error {
+	if e.journal == nil {
+		j, err := e.store.Journal(r.ID)
+		if err != nil {
+			return func() error { return err }
+		}
+		e.journal = j
 	}
-	return nil
+	return e.journal.Stage(r)
 }
 
-// saveRun persists the run under the run mutex. Callers must treat an
+// closeJournal folds the run's journal into a single snapshot. It runs
+// after every stage has returned and before the destination lock is
+// released, so no other process can be writing the run. A failure leaves
+// the snapshot and journal on disk as a valid pair that the next load
+// replays, so it is only a warning.
+func (e *Executor) closeJournal() {
+	e.runMu.Lock()
+	j := e.journal
+	e.journal = nil
+	e.runMu.Unlock()
+	if j == nil || e.skipJournalClose {
+		return
+	}
+	if err := j.Close(); err != nil {
+		e.warnf("compact run state: %v (the journaled state remains valid)", err)
+	}
+}
+
+// stageRunLocked stages the run for persistence; the caller must hold runMu
+// and must call the returned wait with runMu released.
+func (e *Executor) stageRunLocked() func() error {
+	id := e.run.ID
+	wait := e.saveFn(e.run)
+	return func() error {
+		if err := wait(); err != nil {
+			return fmt.Errorf("executor: save run %s: %w", id, err)
+		}
+		return nil
+	}
+}
+
+// saveRun persists the run: it stages the current state under the run
+// mutex and returns once that state is durable. Callers must treat an
 // error as fatal for the current operation: a transfer whose intent or
 // outcome could not be recorded must not start or be reported as finished.
+// Every in-memory change made before the call is covered, including other
+// goroutines' changes that were not yet staged.
 func (e *Executor) saveRun() error {
 	e.runMu.Lock()
-	defer e.runMu.Unlock()
-	return e.saveRunLocked()
+	wait := e.stageRunLocked()
+	e.runMu.Unlock()
+	return wait()
 }
 
 // transitionTasks applies mutate to every task and persists the whole run
-// exactly once. runMu is held across mutation and save, so a concurrent
-// batch goroutine can never interleave between them. If the save fails,
-// every task's previous Status/Attempts/Error is restored in memory and the
-// error is returned: a partially committed transition is impossible, on
-// disk or in memory.
+// exactly once. runMu is held across the mutation and the staging of the
+// save, so a concurrent batch goroutine can never interleave between them
+// and the staged record holds the complete transition (one journal record
+// is all-or-nothing on disk). transitionTasks returns only after that
+// record is durable. If the save fails, every task's previous
+// Status/Attempts/Error is restored in memory and the error is returned: a
+// partially committed transition is impossible, on disk or in memory. The
+// tasks belong to the calling stage, so no other goroutine acts on their
+// transitional values while the commit is in flight.
 func (e *Executor) transitionTasks(tasks []*state.Task, mutate func(*state.Task)) error {
 	e.runMu.Lock()
-	defer e.runMu.Unlock()
 	type snapshot struct {
 		status   state.Status
 		attempts int
@@ -642,10 +696,14 @@ func (e *Executor) transitionTasks(tasks []*state.Task, mutate func(*state.Task)
 		snaps[i] = snapshot{t.Status, t.Attempts, t.Error}
 		mutate(t)
 	}
-	if err := e.saveRunLocked(); err != nil {
+	wait := e.stageRunLocked()
+	e.runMu.Unlock()
+	if err := wait(); err != nil {
+		e.runMu.Lock()
 		for i, t := range tasks {
 			t.Status, t.Attempts, t.Error = snaps[i].status, snaps[i].attempts, snaps[i].err
 		}
+		e.runMu.Unlock()
 		return err
 	}
 	return nil
@@ -1208,6 +1266,7 @@ func syncWith(ctx context.Context, cfg Config, prepare func(*Executor)) (*state.
 		return nil, err
 	}
 	defer func() { _ = lock.Unlock() }()
+	defer e.closeJournal()
 
 	out, err := e.planPhase(ctx)
 	if err != nil {
@@ -1341,6 +1400,7 @@ func resumeWith(ctx context.Context, cfg Config, id string, prepare func(*Execut
 		return run, err
 	}
 	defer func() { _ = lock.Unlock() }()
+	defer e.closeJournal()
 	// Resolve the transport before any stage runs; the daemon transport must
 	// also bootstrap and pass every precheck before the effective
 	// configuration is persisted, so a precheck failure never rewrites the
