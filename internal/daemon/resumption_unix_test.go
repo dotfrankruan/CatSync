@@ -7,8 +7,10 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptrace"
 	"os"
 	"path/filepath"
@@ -295,23 +297,38 @@ func TestRPCSurvivesServerClosingIdleKeepAlive(t *testing.T) {
 // Idle keep-alive RPC connections must not use up MaxConns: the server
 // evicts them before refusing a data connection. With MaxConns 3, a burst
 // of concurrent RPCs leaves idle connections behind (one pooled, others
-// closing), yet three SFTP streams still open. A fourth is a real capacity
-// refusal and must be reported as such, not as TLS_PEER_MISMATCH.
+// closing, possibly one the client dialed but pooled unused), yet three
+// SFTP streams still open. A fourth is a real capacity refusal and must be
+// reported as such, not as TLS_PEER_MISMATCH.
+//
+// The SFTP dials start only once the client has no dial in progress and
+// the server reports every remaining RPC connection evictable, so the
+// outcome does not depend on how fast net/http and the server's
+// connection goroutines run.
 func TestIdleRPCConnectionsDoNotExhaustMaxConns(t *testing.T) {
 	sftpPath := ResolveSFTPPath("")
 	if sftpPath == "" {
 		t.Skip("sftp-server is not installed")
 	}
 	const maxConns = 3
+	srvCh := make(chan *server, 1)
 	ts, timingPath := startTimedServer(t, func(cfg *ServerConfig) {
 		cfg.SFTPPath = sftpPath
 		cfg.Limits.MaxConns = maxConns
+		cfg.testHookServer = func(s *server) { srvCh <- s }
 	}, nil)
+	var srv *server
+	select {
+	case srv = <-srvCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server hook did not run")
+	}
 	c := ts.client
+	dials := countRPCDials(c)
 	ctx := context.Background()
 	var wg sync.WaitGroup
-	// maxConns-1: the bootstrap probe connection may still be registered
-	// for a moment, and a fresh RPC connection is not evictable.
+	// maxConns-1 concurrent RPCs: the bootstrap probe connection may still
+	// be registered, and a just-dialed RPC connection is not evictable.
 	errs := make(chan error, maxConns)
 	for i := 0; i < maxConns-1; i++ {
 		wg.Add(1)
@@ -332,6 +349,11 @@ func TestIdleRPCConnectionsDoNotExhaustMaxConns(t *testing.T) {
 	if _, err := c.Stat(ctx, "/"); err != nil {
 		t.Fatal(err)
 	}
+	rpcConns := waitRPCConnsEvictable(t, srv, dials)
+	if rpcConns == 0 {
+		t.Fatal("no RPC connection is registered; the test would not exercise eviction")
+	}
+	evictedBefore := srv.counters.rpcIdleEvicted.Load()
 	var streams []io.Closer
 	defer func() {
 		for _, s := range streams {
@@ -348,6 +370,9 @@ func TestIdleRPCConnectionsDoNotExhaustMaxConns(t *testing.T) {
 			t.Fatalf("sftp %d: %v", i, err)
 		}
 		streams = append(streams, sc, conn)
+	}
+	if srv.counters.rpcIdleEvicted.Load() == evictedBefore {
+		t.Errorf("%d SFTP streams opened next to %d RPC connections at MaxConns %d without an eviction", maxConns, rpcConns, maxConns)
 	}
 	_, err := c.DialSFTP(ctx)
 	if err == nil {
@@ -389,6 +414,60 @@ func TestIdleRPCConnectionsDoNotExhaustMaxConns(t *testing.T) {
 	}
 	if refused != 1 {
 		t.Errorf("failed sftp data_dial events = %d, want 1", refused)
+	}
+}
+
+// countRPCDials wraps the client's RPC transport dialer and returns the
+// number of dials in progress. Call it before the client sends RPCs.
+func countRPCDials(c *Client) *atomic.Int64 {
+	var n atomic.Int64
+	tr := c.http.Transport.(*http.Transport)
+	dial := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		n.Add(1)
+		defer n.Add(-1)
+		return dial(ctx, network, addr)
+	}
+	return &n
+}
+
+// waitRPCConnsEvictable waits until the client has no RPC dial in
+// progress, the server has no pending handshake, and admit could evict
+// every registered RPC connection right away. It returns how many RPC
+// connections are registered then.
+func waitRPCConnsEvictable(t *testing.T, s *server, dials *atomic.Int64) int {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		ready, n, state := true, 0, ""
+		if d := dials.Load(); d != 0 {
+			ready = false
+			state = fmt.Sprintf("client dials in progress=%d", d)
+		}
+		s.mu.Lock()
+		if len(s.pending) != 0 {
+			ready = false
+			state += fmt.Sprintf(" pending=%d", len(s.pending))
+		}
+		now := time.Now()
+		for c := range s.conns {
+			if !c.rpc {
+				continue
+			}
+			n++
+			if e, _ := c.rpcEvictability(now); e != rpcEvictableNow {
+				ready = false
+				state += fmt.Sprintf(" rpc conn evictability=%d", e)
+			}
+		}
+		s.mu.Unlock()
+		if ready {
+			return n
+		}
+		if now.After(deadline) {
+			t.Fatalf("RPC connections did not become evictable: %s", state)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

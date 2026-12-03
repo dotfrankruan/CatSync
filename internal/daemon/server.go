@@ -73,6 +73,10 @@ type ServerConfig struct {
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
+
+	// testHookServer, when set by an in-package test, receives the server
+	// once it is built, before it accepts data connections.
+	testHookServer func(*server)
 }
 
 func (c *ServerConfig) applyDefaults() {
@@ -358,6 +362,9 @@ func Serve(ctx context.Context, cfg ServerConfig) int {
 		shutdownReq: make(chan bool, 1),
 	}
 	srv.lastDirect.Store(time.Now().UnixNano())
+	if cfg.testHookServer != nil {
+		cfg.testHookServer(srv)
+	}
 	if cfg.Transport == "quic" {
 		go srv.quicAcceptLoop(logf)
 	} else {
