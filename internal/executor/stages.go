@@ -680,6 +680,13 @@ func (e *Executor) rsyncStage(ctx context.Context) error {
 		}
 	}
 	for _, t := range active {
+		// One recheck and, without verification, one durable save per
+		// file: stop at an interrupt. The files not reached stay running,
+		// become pending with the interruption note, and the resume's
+		// reconciliation claims them without a second transfer.
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("rsync stage interrupted: %w", err)
+		}
 		if e.run.Config.Direction.Effective() != state.DirectionRemoteToLocal {
 			ok, rerr := e.recheckAfter(t)
 			if rerr != nil {

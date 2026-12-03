@@ -1623,6 +1623,14 @@ func (e *Executor) execute(ctx context.Context) (retErr error) {
 		}
 		record("verification", err)
 	}
+	// A late stage whose last step finished just as the run was cancelled
+	// can return nil with work left (for example a command that completed
+	// before the cancellation was seen). Such a run is interrupted, not
+	// failed by finalize's never-transferred guard and never completed. A
+	// run whose every task is done completes normally.
+	if ctx.Err() != nil && e.unfinishedWork() {
+		return interrupted("finalization")
+	}
 	if ferr := e.finalize(errs); ferr != nil {
 		if cause != nil {
 			// Keep the aggregate message and the structured first cause
@@ -1632,6 +1640,22 @@ func (e *Executor) execute(ctx context.Context) (retErr error) {
 		return ferr
 	}
 	return nil
+}
+
+// unfinishedWork reports whether the run still has a task pending or
+// running, or an outstanding mirror reconciliation.
+func (e *Executor) unfinishedWork() bool {
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	if e.run.Config.Mirror && !e.run.MirrorReconciled {
+		return true
+	}
+	for _, t := range e.run.Tasks {
+		if t.Status == state.StatusPending || t.Status == state.StatusRunning {
+			return true
+		}
+	}
+	return false
 }
 
 // interrupt converts the run to its resumable interrupted form and saves.

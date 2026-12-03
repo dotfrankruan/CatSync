@@ -385,3 +385,175 @@ func TestVerifyInterruptDuringRemoteHash(t *testing.T) {
 	}
 	f.resumeAndCheck(t, run, env, "verify: SHA-256 content check of %d file(s)")
 }
+
+// cancelOnStageSave is cancelOnVerificationSave for any stage.
+func cancelOnStageSave(stageName string, nth int) (func(*Executor), <-chan struct{}) {
+	reached := make(chan struct{})
+	var once sync.Once
+	return func(e *Executor) {
+		var mu sync.Mutex
+		in, saves := false, 0
+		e.stageHook = func(stage, event string) {
+			if stage == stageName {
+				mu.Lock()
+				in = event == "start"
+				mu.Unlock()
+			}
+		}
+		store := e.store
+		e.saveFn = func(r *state.Run) error {
+			err := store.Save(r)
+			mu.Lock()
+			hit := false
+			if in {
+				saves++
+				hit = saves == nth
+			}
+			mu.Unlock()
+			if hit {
+				once.Do(func() { close(reached) })
+				time.Sleep(50 * time.Millisecond)
+			}
+			return err
+		}
+	}, reached
+}
+
+// TestRsyncStageInterruptDuringCompletionLoop: the conservative rsync
+// stage records one completion per file after rsync exits; a cancellation
+// there stops the stage, the run is interrupted (not completed), and the
+// resume claims the transferred files without running rsync again.
+func TestRsyncStageInterruptDuringCompletionLoop(t *testing.T) {
+	h := newHarness(t)
+	var recs []string
+	for i := 0; i < 6; i++ {
+		name := fmt.Sprintf("f%d.txt", i)
+		h.writeSrc(name, 10+i)
+		recs = append(recs, h.newFileRecord(name))
+	}
+	h.scriptSSHFreshDest(h.writeManifest("post", manifestContent(recs...)))
+	h.writeScript("rsync", "exit=0")
+	cfg := h.config()
+	cfg.Backend = state.BackendRsync
+	cfg.Verify = state.VerifyNone
+	var out synchronizedBuffer
+	cfg.Stdout, cfg.Stderr = &out, &out
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Save 1 is the batch's running intent, save 2 the first completion.
+	prepare, reached := cancelOnStageSave("rsync", 2)
+	type result struct {
+		run *state.Run
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		run, err := syncWith(ctx, cfg, prepare)
+		done <- result{run, err}
+	}()
+	select {
+	case <-reached:
+		cancel()
+	case r := <-done:
+		t.Fatalf("run finished before the interrupt point: %v\n%s", r.err, out.String())
+	}
+	cancelled := time.Now()
+	r := <-done
+	if took := time.Since(cancelled); took > interruptBound {
+		t.Errorf("run returned %v after the interrupt", took)
+	}
+	if r.err == nil || !errors.Is(r.err, context.Canceled) || !strings.Contains(r.err.Error(), "rsync stage") {
+		t.Fatalf("Sync = %v, want the rsync stage's interruption\n%s", r.err, out.String())
+	}
+	if r.run.Status != state.StatusFailed || !strings.Contains(r.run.Error, "interrupted") || !r.run.Resumable() {
+		t.Fatalf("run = %s (%q), want interrupted and resumable", r.run.Status, r.run.Error)
+	}
+	pending := 0
+	for _, task := range r.run.Tasks {
+		if task.Backend != state.BackendRsync {
+			t.Fatalf("task %s backend = %s, want rsync", task.Path, task.Backend)
+		}
+		switch task.Status {
+		case state.StatusPending:
+			pending++
+		case state.StatusCompleted:
+		default:
+			t.Errorf("task %s = %s (%q)", task.Path, task.Status, task.Error)
+		}
+	}
+	if pending == 0 {
+		t.Fatal("every task completed: the interrupt was ignored")
+	}
+
+	run2, err := Resume(context.Background(), Config{StateDir: h.stateDir, Programs: cfg.Programs, Env: cfg.Env}, r.run.ID)
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if run2.Status != state.StatusCompleted {
+		t.Fatalf("resumed run = %s (%q)", run2.Status, run2.Error)
+	}
+	if got := len(toolInvocations(h.invocations(), "rsync")); got != 1 {
+		t.Errorf("rsync invocations = %d, want 1 (the resume re-transfers nothing)", got)
+	}
+}
+
+// TestMirrorInterruptLeavesResumableRun pins the mirror-reconcile stage's
+// interrupt behaviour: the mirror rsync is killed promptly, the
+// reconciliation is not recorded, and the resume runs it again.
+func TestMirrorInterruptLeavesResumableRun(t *testing.T) {
+	h := newHarness(t)
+	h.writeSrc("small.txt", 10)
+	h.scriptSSHFreshDest(h.writeManifest("post", manifestContent(h.newFileRecord("small.txt"))))
+	ready := filepath.Join(t.TempDir(), "ready")
+	h.writeScript("rsync", "match=--files-from=-\nexit=0\n---\nmatch=--delete-delay\nnth=2\nready_file="+ready+"\nsleep_ms=60000\nexit=0\n---\nmatch=--delete-delay\nexit=0\n")
+	cfg := h.config()
+	cfg.Mirror = true
+	cfg.Verify = state.VerifySize
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type result struct {
+		run *state.Run
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		run, err := Sync(ctx, cfg)
+		done <- result{run, err}
+	}()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("mirror rsync never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	cancelled := time.Now()
+	r := <-done
+	if took := time.Since(cancelled); took > interruptBound {
+		t.Errorf("run returned %v after the interrupt", took)
+	}
+	if r.err == nil || !errors.Is(r.err, context.Canceled) || !strings.Contains(r.err.Error(), "mirror stage") {
+		t.Fatalf("Sync = %v, want the mirror stage's interruption", r.err)
+	}
+	if r.run.MirrorReconciled || r.run.Status != state.StatusFailed || !strings.Contains(r.run.Error, "interrupted") || !r.run.Resumable() {
+		t.Fatalf("run = %s (%q) reconciled %v, want interrupted, resumable, not reconciled", r.run.Status, r.run.Error, r.run.MirrorReconciled)
+	}
+	for _, inv := range h.invocations() {
+		if mockexec.ProcessAlive(inv.PID) == nil {
+			t.Errorf("%s pid %d outlived the interrupted run", inv.Tool, inv.PID)
+		}
+	}
+	run2, err := Resume(context.Background(), Config{StateDir: h.stateDir, Programs: cfg.Programs, Env: cfg.Env}, r.run.ID)
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if run2.Status != state.StatusCompleted || !run2.MirrorReconciled {
+		t.Fatalf("resumed run = %s (%q) reconciled %v", run2.Status, run2.Error, run2.MirrorReconciled)
+	}
+}
