@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"testing"
 	"time"
 
@@ -171,14 +172,16 @@ func TestAdmitEvictsOnlyIdleRPCConnections(t *testing.T) {
 		pending:    map[net.Conn]struct{}{},
 		pendingSem: make(chan struct{}, 8),
 	}
-	add := func(idle bool, last int64) *trackedConn {
-		tc := &trackedConn{Conn: nopConn{}, srv: s}
-		tc.rpcIdle.Store(idle)
+	add := func(rpc bool, last int64) *trackedConn {
+		tc := &trackedConn{Conn: nopConn{}, srv: s, rpc: rpc, created: time.Now()}
+		if rpc {
+			idleAfterOneRequest(tc)
+		}
 		tc.lastActive.Store(last)
 		s.conns[tc] = struct{}{}
 		return tc
 	}
-	data := add(false, 1)    // SFTP/exec or an RPC in progress
+	data := add(false, 1)    // SFTP/exec
 	newer := add(true, 300)  // idle RPC, recently used
 	oldest := add(true, 200) // idle RPC, least recently used
 	if !s.admit(nopConn{}) {
@@ -193,8 +196,9 @@ func TestAdmitEvictsOnlyIdleRPCConnections(t *testing.T) {
 	if s.counters.rpcIdleEvicted.Load() != 1 {
 		t.Errorf("evictions = %d", s.counters.rpcIdleEvicted.Load())
 	}
-	// Now: data, newer, one pending. Mark newer active: nothing evictable.
-	newer.rpcIdle.Store(false)
+	// Now: data, newer, one pending. Request bytes arrive on newer:
+	// nothing is evictable.
+	newer.noteRequestBytes()
 	if s.admit(nopConn{}) {
 		t.Fatal("admit evicted a connection that is not an idle RPC connection")
 	}
@@ -206,22 +210,154 @@ func TestAdmitEvictsOnlyIdleRPCConnections(t *testing.T) {
 	}
 }
 
-// Reading request bytes clears the idle mark at once, before net/http
-// reports StateActive, so a connection carrying a request is not evicted.
+// idleAfterOneRequest drives tc through one request and response to
+// StateIdle, the way net/http does.
+func idleAfterOneRequest(tc *trackedConn) {
+	tc.setHTTPState(http.StateNew)
+	tc.noteRequestBytes()
+	tc.setHTTPState(http.StateActive)
+	tc.noteHandlerDone()
+	tc.noteResponseBytes()
+	tc.setHTTPState(http.StateIdle)
+}
+
+func evictability(tc *trackedConn) rpcEvictability {
+	e, _ := tc.rpcEvictability(time.Now())
+	return e
+}
+
+// Reading request bytes makes the connection non-evictable at once, before
+// net/http reports StateActive, so a connection carrying a request is not
+// evicted.
 func TestTrackedConnReadClearsRPCIdle(t *testing.T) {
 	s := &server{conns: map[*trackedConn]struct{}{}}
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
-	tc := newTrackedConn(a, s)
-	tc.rpcIdle.Store(true)
+	tc := newTrackedRPCConn(a, s)
+	idleAfterOneRequest(tc)
+	if e := evictability(tc); e != rpcEvictableNow {
+		t.Fatalf("idle connection evictability = %d, want now", e)
+	}
 	go func() { _, _ = b.Write([]byte("P")) }()
 	buf := make([]byte, 1)
 	if _, err := tc.Read(buf); err != nil {
 		t.Fatal(err)
 	}
-	if tc.rpcIdle.Load() {
-		t.Error("rpcIdle still set after request bytes were read")
+	if e := evictability(tc); e != rpcNotEvictable {
+		t.Errorf("evictability after request bytes were read = %d, want not evictable", e)
+	}
+}
+
+// net/http reports StateIdle after it flushed the response, and its
+// background read can have read the next request's first byte by then.
+// Such a connection must not be marked evictable.
+func TestRequestBytesBeforeStateIdleKeepConnectionNotEvictable(t *testing.T) {
+	s := &server{conns: map[*trackedConn]struct{}{}}
+	tc := newTrackedRPCConn(nopConn{}, s)
+	tc.setHTTPState(http.StateNew)
+	tc.noteRequestBytes()
+	tc.setHTTPState(http.StateActive)
+	tc.noteHandlerDone()
+	tc.noteResponseBytes()
+	tc.noteRequestBytes() // background read: the next request has begun
+	tc.setHTTPState(http.StateIdle)
+	if e := evictability(tc); e != rpcNotEvictable {
+		t.Errorf("evictability = %d, want not evictable", e)
+	}
+	// The next response completes it; then it is idle again.
+	tc.setHTTPState(http.StateActive)
+	tc.noteHandlerDone()
+	tc.noteResponseBytes()
+	tc.setHTTPState(http.StateIdle)
+	if e := evictability(tc); e != rpcEvictableNow {
+		t.Errorf("evictability after the next response = %d, want now", e)
+	}
+}
+
+// An RPC connection that never carried a request (the client pooled it
+// unused) is evictable once rpcNewConnGrace has passed, and admit waits
+// for the grace instead of refusing.
+func TestAdmitEvictsUnusedRPCConnectionAfterGrace(t *testing.T) {
+	s := &server{
+		cfg:        ServerConfig{Limits: protocol.Limits{MaxConns: 2}},
+		conns:      map[*trackedConn]struct{}{},
+		pending:    map[net.Conn]struct{}{},
+		pendingSem: make(chan struct{}, 8),
+	}
+	data := newTrackedConn(nopConn{}, s)
+	unused := newTrackedRPCConn(nopConn{}, s)
+	unused.setHTTPState(http.StateNew)
+	if e, at := unused.rpcEvictability(unused.created); e != rpcEvictableSoon || !at.Equal(unused.created.Add(rpcNewConnGrace)) {
+		t.Fatalf("fresh unused connection = %d until %v, want soon until created+grace", e, at)
+	}
+	graceEnd := unused.created.Add(rpcNewConnGrace)
+	if !s.admit(nopConn{}) {
+		t.Fatal("admit refused although the unused RPC connection becomes evictable within the wait")
+	}
+	if now := time.Now(); now.Before(graceEnd) {
+		t.Errorf("admit evicted the unused connection %v before its grace ended", graceEnd.Sub(now))
+	}
+	if _, ok := s.conns[unused]; ok {
+		t.Error("the unused RPC connection was not evicted")
+	}
+	if _, ok := s.conns[data]; !ok {
+		t.Error("a data connection was evicted")
+	}
+}
+
+// When the handler has returned but net/http has not reported StateIdle
+// yet, admit waits for the transition and then evicts. If the connection
+// never becomes idle, admit refuses after at most rpcEvictWait.
+func TestAdmitWaitsBoundedForFinishingRPCConnection(t *testing.T) {
+	newServer := func() *server {
+		return &server{
+			cfg:        ServerConfig{Limits: protocol.Limits{MaxConns: 1}},
+			conns:      map[*trackedConn]struct{}{},
+			pending:    map[net.Conn]struct{}{},
+			pendingSem: make(chan struct{}, 8),
+		}
+	}
+	finishing := func(s *server) *trackedConn {
+		tc := newTrackedRPCConn(nopConn{}, s)
+		tc.setHTTPState(http.StateNew)
+		tc.noteRequestBytes()
+		tc.setHTTPState(http.StateActive)
+		tc.noteHandlerDone()
+		return tc
+	}
+
+	s := newServer()
+	tc := finishing(s)
+	if e := evictability(tc); e != rpcEvictableSoon {
+		t.Fatalf("finishing connection evictability = %d, want soon", e)
+	}
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		tc.noteResponseBytes()
+		tc.setHTTPState(http.StateIdle)
+	}()
+	if !s.admit(nopConn{}) {
+		t.Fatal("admit refused although the finishing RPC connection became idle")
+	}
+	if _, ok := s.conns[tc]; ok {
+		t.Error("the RPC connection was not evicted after it became idle")
+	}
+
+	s = newServer()
+	tc = finishing(s)
+	start := time.Now()
+	if s.admit(nopConn{}) {
+		t.Fatal("admit evicted a connection that never became idle")
+	}
+	if waited := time.Since(start); waited < rpcEvictWait || waited > rpcEvictWait+2*time.Second {
+		t.Errorf("admit refused after %v, want about %v", waited, rpcEvictWait)
+	}
+	if _, ok := s.conns[tc]; !ok {
+		t.Error("the finishing RPC connection was evicted")
+	}
+	if len(s.pendingSem) != 0 {
+		t.Errorf("pending slots held = %d, want 0", len(s.pendingSem))
 	}
 }
 

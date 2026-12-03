@@ -176,10 +176,14 @@ type server struct {
 	httpLn    *chanListener
 	counters  counters
 
-	pendingSem   chan struct{}
-	mu           sync.Mutex
-	conns        map[*trackedConn]struct{}
-	pending      map[net.Conn]struct{}
+	pendingSem chan struct{}
+	mu         sync.Mutex
+	conns      map[*trackedConn]struct{}
+	pending    map[net.Conn]struct{}
+	// connChanged is closed (and cleared) when a tracked connection closes
+	// or an RPC connection changes HTTP state; admit waits on it. Guarded
+	// by mu, created on demand.
+	connChanged  chan struct{}
 	children     map[*childProcess]struct{}
 	closedOnce   sync.Once
 	shutdownOnce sync.Once
@@ -363,6 +367,7 @@ func Serve(ctx context.Context, cfg ServerConfig) int {
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       httpServerIdleTimeout,
 			ConnState:         trackRPCConnState,
+			ConnContext:       rpcConnContext,
 		}
 		go func() {
 			if err := srv.http.Serve(srv.httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
@@ -524,7 +529,7 @@ func (s *server) handleConn(conn net.Conn) {
 		return
 	}
 	if alpn == protocol.ALPNHTTP {
-		tc := newTrackedConn(tlsConn, s)
+		tc := newTrackedRPCConn(tlsConn, s)
 		if !s.httpLn.push(tc) {
 			_ = tc.Close()
 			return
@@ -594,30 +599,49 @@ func (s *server) atCapacityLocked() bool {
 // admit registers a just-accepted connection as a pending handshake, or
 // reports false when it must be dropped. It takes a pending-handshake slot
 // first, then checks the global MaxConns budget. When that budget is full,
-// the least recently used idle keep-alive RPC connection is closed to make
-// room, so idle RPC connections never block an SFTP, exec, or RPC dial.
-// Only connections whose HTTP state is idle are evicted, never one with a
-// request in progress, nor SFTP or exec connections. If the client is
-// sending a request on the evicted connection at that moment, it sees the
-// keep-alive race and retries replay-safe routes (rpc_replay.go).
+// the least recently used evictable RPC connection is closed to make room
+// (see rpcEvictability), so idle RPC connections never block an SFTP,
+// exec, or RPC dial. A connection with request bytes read since its last
+// response is never evicted, nor is an SFTP or exec connection.
+//
+// If nothing is evictable yet but an RPC connection is about to be (its
+// response is being finished, or it is a connection without a request
+// still inside rpcNewConnGrace), admit waits for it, at most rpcEvictWait.
+// If the client is sending a request on the evicted connection at that
+// moment, it sees the keep-alive race and retries replay-safe routes
+// (rpc_replay.go).
 func (s *server) admit(conn net.Conn) bool {
 	select {
 	case s.pendingSem <- struct{}{}:
 	default:
 		return false
 	}
+	deadline := time.Now().Add(rpcEvictWait)
 	var victim *trackedConn
 	s.mu.Lock()
-	if s.atCapacityLocked() {
-		victim = s.idleRPCConnLocked()
-		if victim == nil {
+	for s.atCapacityLocked() {
+		now := time.Now()
+		var soon bool
+		var wakeAt time.Time
+		victim, soon, wakeAt = s.rpcEvictionCandidateLocked(now)
+		if victim != nil {
+			// Unregister now so the slot is free before the close
+			// completes and no concurrent admit picks the same victim.
+			delete(s.conns, victim)
+			break
+		}
+		if !soon || !now.Before(deadline) || (s.ctx != nil && s.ctx.Err() != nil) {
 			s.mu.Unlock()
 			<-s.pendingSem
 			return false
 		}
-		// Unregister now so the slot is free before the close completes
-		// and no concurrent admit picks the same victim.
-		delete(s.conns, victim)
+		if wakeAt.IsZero() || wakeAt.After(deadline) {
+			wakeAt = deadline
+		}
+		changed := s.connChangedLocked()
+		s.mu.Unlock()
+		s.waitConnChange(changed, wakeAt)
+		s.mu.Lock()
 	}
 	s.pending[conn] = struct{}{}
 	s.mu.Unlock()
@@ -626,31 +650,6 @@ func (s *server) admit(conn net.Conn) bool {
 		_ = victim.Close()
 	}
 	return true
-}
-
-// idleRPCConnLocked returns the least recently active idle keep-alive RPC
-// connection, or nil. s.mu must be held.
-func (s *server) idleRPCConnLocked() *trackedConn {
-	var victim *trackedConn
-	for c := range s.conns {
-		if !c.rpcIdle.Load() {
-			continue
-		}
-		if victim == nil || c.lastActive.Load() < victim.lastActive.Load() {
-			victim = c
-		}
-	}
-	return victim
-}
-
-// trackRPCConnState is the http.Server ConnState hook. It marks a tracked
-// RPC connection evictable only while net/http reports it idle between
-// requests; trackedConn.Read clears the mark as soon as request bytes
-// arrive, before net/http reports StateActive.
-func trackRPCConnState(c net.Conn, state http.ConnState) {
-	if tc, ok := c.(*trackedConn); ok {
-		tc.rpcIdle.Store(state == http.StateIdle)
-	}
 }
 
 // shutdown performs the DRAINING sequence in the documented order and closes
@@ -862,15 +861,28 @@ type trackedConn struct {
 	net.Conn
 	srv        *server
 	lastActive atomic.Int64
-	// rpcIdle is true while an HTTP RPC connection sits idle between
-	// requests (see trackRPCConnState); only such connections are evicted
-	// at the MaxConns cap.
-	rpcIdle atomic.Bool
+	// rpc marks an HTTP RPC connection. It is set before the connection is
+	// registered and never changes; only RPC connections keep rpcState and
+	// can be evicted at the MaxConns cap.
+	rpc      bool
+	created  time.Time
+	rpcMu    sync.Mutex
+	rpcState rpcConnState
 }
 
+// newTrackedConn registers an SFTP or exec connection.
 func newTrackedConn(c net.Conn, s *server) *trackedConn {
-	tc := &trackedConn{Conn: c, srv: s}
-	tc.lastActive.Store(time.Now().UnixNano())
+	return s.track(&trackedConn{Conn: c, srv: s})
+}
+
+// newTrackedRPCConn registers an HTTP RPC connection.
+func newTrackedRPCConn(c net.Conn, s *server) *trackedConn {
+	return s.track(&trackedConn{Conn: c, srv: s, rpc: true})
+}
+
+func (s *server) track(tc *trackedConn) *trackedConn {
+	tc.created = time.Now()
+	tc.lastActive.Store(tc.created.UnixNano())
 	s.mu.Lock()
 	s.conns[tc] = struct{}{}
 	s.mu.Unlock()
@@ -880,7 +892,7 @@ func newTrackedConn(c net.Conn, s *server) *trackedConn {
 func (t *trackedConn) Read(p []byte) (int, error) {
 	n, err := t.Conn.Read(p)
 	if n > 0 {
-		t.rpcIdle.Store(false)
+		t.noteRequestBytes()
 	}
 	t.lastActive.Store(time.Now().UnixNano())
 	return n, err
@@ -888,6 +900,9 @@ func (t *trackedConn) Read(p []byte) (int, error) {
 
 func (t *trackedConn) Write(p []byte) (int, error) {
 	n, err := t.Conn.Write(p)
+	if n > 0 {
+		t.noteResponseBytes()
+	}
 	t.lastActive.Store(time.Now().UnixNano())
 	return n, err
 }
@@ -895,6 +910,7 @@ func (t *trackedConn) Write(p []byte) (int, error) {
 func (t *trackedConn) Close() error {
 	t.srv.mu.Lock()
 	delete(t.srv.conns, t)
+	t.srv.notifyConnChangedLocked()
 	t.srv.mu.Unlock()
 	return t.Conn.Close()
 }

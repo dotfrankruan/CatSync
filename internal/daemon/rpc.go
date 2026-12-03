@@ -99,6 +99,9 @@ func (s *server) httpHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.counters.rpcActive.Add(1)
 		defer s.counters.rpcActive.Add(-1)
+		if tc, ok := r.Context().Value(rpcConnKey{}).(*trackedConn); ok {
+			defer tc.noteHandlerDone()
+		}
 		mux.ServeHTTP(w, r)
 	})
 }
