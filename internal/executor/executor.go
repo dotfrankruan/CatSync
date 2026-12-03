@@ -1872,8 +1872,16 @@ func (e *Executor) retireCheckpoint(t *state.Task) error {
 // temporary object retired, because the published file is already live and no
 // transfer remains.
 //
+// With a verification mode the match is not taken as proof: the tasks are
+// handed to the verification stage instead (marked running in one save, as
+// a stage leaves its transferred files), so a run interrupted during
+// verification gets its size or SHA-256 check on resume rather than being
+// completed by the metadata match alone. Their temps and checkpoints are
+// then retired by the verification stage's completion.
+//
 // A failure to read the destination manifest is a warning, not a resume
-// failure: the stages then simply do their normal work.
+// failure: the stages then simply do their normal work. A cancellation
+// stops the pass; the tasks it has not reached keep their state.
 func (e *Executor) reconcileAlreadyPresent(ctx context.Context) {
 	e.runMu.Lock()
 	var candidates []*state.Task
@@ -1903,8 +1911,32 @@ func (e *Executor) reconcileAlreadyPresent(ctx context.Context) {
 		e.warnf("resume reconciliation skipped: %v", err)
 		return
 	}
+	if e.run.Config.Verify != state.VerifyNone {
+		var present []*state.Task
+		for _, t := range candidates {
+			entry, ok := manifest[t.Path]
+			if ok && entry.Size == t.Size && entry.ModTime.Equal(t.ModTime) {
+				present = append(present, t)
+			}
+		}
+		if len(present) == 0 {
+			return
+		}
+		if err := e.transitionTasks(present, func(t *state.Task) {
+			t.Status = state.StatusRunning
+			t.Error = ""
+		}); err != nil {
+			e.warnf("resume reconciliation skipped: %v", err)
+			return
+		}
+		e.logf("resume: %d file(s) already present at the destination; verifying them without transferring", len(present))
+		return
+	}
 	reconciled := 0
 	for _, t := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
 		entry, ok := manifest[t.Path]
 		if !ok || entry.Size != t.Size || !entry.ModTime.Equal(t.ModTime) {
 			continue

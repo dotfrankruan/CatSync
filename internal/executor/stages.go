@@ -856,6 +856,17 @@ func ensureLocalParents(root string, tasks []*state.Task) error {
 // verifyStage performs the requested completion verification for every task
 // that finished its stage. Verification is batched: one remote manifest
 // collection covers all tasks, never one SSH connection per file.
+//
+// Interruption: the stage checks the context before every per-file step
+// (each one is a durable state save and, for a native task, a temp
+// removal, so a large tree spends most of the stage there) and returns an
+// error wrapping ctx.Err() as soon as it ends. A remote command (manifest,
+// hash-tool probe, hash batch) cut short by the cancellation fails no
+// task: the unverified tasks stay running, execute converts them to
+// pending with the interruption note, and the resume verifies them again.
+// The one task whose completion was being recorded when the cancellation
+// arrived still gets its bounded post-publish temp removal
+// (completeNativeTask, tempCleanupTimeout).
 func (e *Executor) verifyStage(ctx context.Context) error {
 	if e.run.Config.Verify == state.VerifyNone {
 		return nil
@@ -871,6 +882,15 @@ func (e *Executor) verifyStage(ctx context.Context) error {
 	if len(candidates) == 0 {
 		return nil
 	}
+	interrupted := func() error {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("verification interrupted: %w", err)
+		}
+		return nil
+	}
+	if err := interrupted(); err != nil {
+		return err
+	}
 	e.logf("verify: size check of %d file(s) (size equality is not content proof)", len(candidates))
 	var manifest map[string]discovery.RemoteEntry
 	known := true
@@ -879,6 +899,9 @@ func (e *Executor) verifyStage(ctx context.Context) error {
 		manifest, err = collectLocalManifest(e.run.Destination.Path)
 	} else {
 		manifest, known, err = e.remote.DestManifest(ctx)
+	}
+	if ierr := interrupted(); ierr != nil {
+		return ierr
 	}
 	if err != nil || !known {
 		if err == nil {
@@ -913,13 +936,24 @@ func (e *Executor) verifyStage(ctx context.Context) error {
 	if len(sizeOK) == 0 {
 		return fmt.Errorf("size verification failed for %d file(s): %s", len(failures), strings.Join(quoteAll(failures, 5), ", "))
 	}
-
-	if e.run.Config.Verify == state.VerifySize {
-		for _, t := range sizeOK {
+	// completeAll records the verified tasks completed one by one and
+	// stops at the first sign of the interruption.
+	completeAll := func(tasks []*state.Task) error {
+		for _, t := range tasks {
+			if err := interrupted(); err != nil {
+				return err
+			}
 			e.progressChecked(1)
 			if err := e.completeVerifiedTask(ctx, t); err != nil {
 				return err
 			}
+		}
+		return nil
+	}
+
+	if e.run.Config.Verify == state.VerifySize {
+		if err := completeAll(sizeOK); err != nil {
+			return err
 		}
 		if len(failures) > 0 {
 			return fmt.Errorf("size verification failed for %d file(s): %s", len(failures), strings.Join(quoteAll(failures, 5), ", "))
@@ -928,6 +962,9 @@ func (e *Executor) verifyStage(ctx context.Context) error {
 	}
 
 	capability, toolErr := e.remote.HashCapability(ctx)
+	if err := interrupted(); err != nil {
+		return err
+	}
 	tool := capability.Tool
 	if toolErr != nil {
 		for _, t := range sizeOK {
@@ -950,11 +987,8 @@ func (e *Executor) verifyStage(ctx context.Context) error {
 		// Default auto mode deliberately degrades to size only. It never
 		// reads remote file contents back through SFTP as a fallback.
 		e.finalWarnings = append(e.finalWarnings, noRemoteHashToolWarning)
-		for _, t := range sizeOK {
-			e.progressChecked(1)
-			if err := e.completeVerifiedTask(ctx, t); err != nil {
-				return err
-			}
+		if err := completeAll(sizeOK); err != nil {
+			return err
 		}
 		if len(failures) > 0 {
 			return fmt.Errorf("size verification failed for %d file(s): %s", len(failures), strings.Join(quoteAll(failures, 5), ", "))
@@ -964,6 +998,9 @@ func (e *Executor) verifyStage(ctx context.Context) error {
 
 	e.logf("verify: SHA-256 content check of %d file(s) using remote %s", len(sizeOK), tool)
 	remote, err := e.remote.Hashes(ctx, tool, sizeOK)
+	if ierr := interrupted(); ierr != nil {
+		return ierr
+	}
 	if err != nil {
 		for _, t := range sizeOK {
 			if ferr := e.failTask(t, fmt.Sprintf("SHA-256 verification failed: %v", err)); ferr != nil {
@@ -973,7 +1010,13 @@ func (e *Executor) verifyStage(ctx context.Context) error {
 		return err
 	}
 	for _, t := range sizeOK {
-		local, lerr := e.localHash(t)
+		if err := interrupted(); err != nil {
+			return err
+		}
+		local, lerr := e.localHash(ctx, t)
+		if ierr := interrupted(); ierr != nil {
+			return ierr
+		}
 		if lerr != nil {
 			if ferr := e.failTask(t, fmt.Sprintf("SHA-256 verification failed: hash local endpoint: %v", lerr)); ferr != nil {
 				return ferr

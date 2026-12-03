@@ -98,6 +98,11 @@ func (e *Executor) remoteHashes(ctx context.Context, tool remoteHashTool, tasks 
 	const maxScriptBytes = 48 << 10
 	result := make(map[string]string, len(tasks))
 	for start := 0; start < len(tasks); {
+		// A cancelled run starts no further batch (runAux would refuse
+		// it too; this names the cause).
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("remote SHA-256 with %s: %w", tool, err)
+		}
 		var script strings.Builder
 		script.WriteString("set -e; ")
 		end := start
@@ -168,7 +173,10 @@ func parseHashRecords(data string, out map[string]string) error {
 	return nil
 }
 
-func (e *Executor) localHash(t *state.Task) (string, error) {
+// localHash hashes a task's local file. The read stops at the
+// cancellation of ctx, so an interrupt never waits for a large file to be
+// read through.
+func (e *Executor) localHash(ctx context.Context, t *state.Task) (string, error) {
 	p := filepath.Join(e.localRoot(), filepath.FromSlash(t.Path))
 	f, err := os.Open(p)
 	if err != nil {
@@ -176,8 +184,21 @@ func (e *Executor) localHash(t *state.Task) (string, error) {
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, ctxReader{ctx: ctx, r: f}); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ctxReader fails reads once ctx has ended.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
