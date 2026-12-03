@@ -10,9 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/dotfrankruan/CatSync/internal/backend/multistream"
 	"github.com/dotfrankruan/CatSync/internal/benchtiming"
 	"github.com/dotfrankruan/CatSync/internal/state"
 	"github.com/dotfrankruan/CatSync/internal/target"
@@ -385,4 +387,142 @@ func TestNativeLargeStageInterruptThenResume(t *testing.T) {
 		t.Fatalf("resumed run = %s (%q)", run2.Status, run2.Error)
 	}
 	h.assertSrcEqualsRemote(names...)
+}
+
+// syncBuffer is a bytes.Buffer safe for the executor's concurrent writers.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// poolDegradationWarnings are the stage-pool warnings of sessionpool.go;
+// "already closed" is the text of the errors an interrupt causes.
+var poolDegradationWarnings = []string{
+	"could not use SFTP session",
+	"could not add SFTP session",
+	"it will not be reused",
+	"closing SFTP sessions",
+	"already closed",
+}
+
+// TestNativeLargeInterruptWhileRampingIsQuiet: interrupting a multi-file,
+// multi-stream native stage while its shared pool is still ramping prints
+// no pool warning (before the fix, files that stopped first handed their
+// closed sessions to files still copying, and each failed late join was
+// printed as "a file could not use SFTP session N ... file already
+// closed"; Close's teardown errors as "closing SFTP sessions"). The run is
+// interrupted and resumable, and the resume is byte-exact.
+func TestNativeLargeInterruptWhileRampingIsQuiet(t *testing.T) {
+	h := newHarness(t)
+	var names []string
+	for i := 0; i < 8; i++ {
+		name := fmt.Sprintf("big%d.bin", i)
+		h.writeSrc(name, 40<<20) // three 16 MiB chunks
+		names = append(names, name)
+	}
+	h.writeScript("ssh", "match=if [ -d\nexit=42\n")
+	cfg := h.configNative()
+	cfg.Verify = state.VerifyNone
+	cfg.Jobs, cfg.Streams = 4, 4
+	cfg.Env = h.nativeEnv(mockexec.EnvSFTPDialDelayMS + "=60")
+	stderr := &syncBuffer{}
+	cfg.Stderr = stderr
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var (
+		mu                   sync.Mutex
+		durable              bool
+		ready, readyAtCancel int
+		cancelled            bool
+	)
+	pool := nativePoolSessions(len(names), cfg.Jobs, cfg.Streams)
+	hook := func(stage string, ev multistream.SessionEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch ev.Kind {
+		case multistream.EventFirstChunkWritten:
+			durable = true
+		case multistream.EventSessionReady:
+			ready++
+		}
+		// Interrupt once data is durable and half the pool is up.
+		if !cancelled && durable && ready >= pool/2 {
+			cancelled, readyAtCancel = true, ready
+			cancel()
+		}
+	}
+	run, err := syncWith(ctx, cfg, func(e *Executor) { e.sessionEventHook = hook })
+	if err == nil {
+		t.Fatal("the run finished before the interrupt; the test did not interrupt anything")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Sync = %v, want context.Canceled", err)
+	}
+	if run.Status == state.StatusCompleted {
+		t.Fatal("interrupted run recorded as completed")
+	}
+	mu.Lock()
+	if readyAtCancel >= pool {
+		t.Errorf("all %d sessions were up at the interrupt; want it while the pool ramps", pool)
+	}
+	mu.Unlock()
+	out := stderr.String()
+	if !strings.Contains(out, "interrupted; run "+run.ID+" is safe to resume") {
+		t.Errorf("stderr lacks the interrupt notice:\n%s", out)
+	}
+	for _, w := range poolDegradationWarnings {
+		if strings.Contains(out, w) {
+			t.Errorf("interrupt printed a pool warning (%q):\n%s", w, out)
+		}
+	}
+
+	run2, err := Resume(context.Background(), Config{
+		StateDir: h.stateDir,
+		Programs: cfg.Programs,
+		Env:      h.nativeEnv(),
+	}, run.ID)
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if run2.Status != state.StatusCompleted {
+		t.Fatalf("resumed run = %s (%q)", run2.Status, run2.Error)
+	}
+	h.assertSrcEqualsRemote(names...)
+}
+
+// TestStagePoolWarnsOnRealDegradation pins the stage pool's warnings for
+// real (not interrupt-caused) degradation, which the pool still reports: a
+// late handle that could not open (a dead session or a changed temp), a
+// lost session, and a failed ramp dial.
+func TestStagePoolWarnsOnRealDegradation(t *testing.T) {
+	var stderr bytes.Buffer
+	e := &Executor{stderr: &stderr}
+	sp := &stagePool{stage: "native-large"}
+	on := sp.onEvent(e)
+	on(multistream.SessionEvent{Kind: multistream.EventHandleJoinFailed, Session: 3,
+		Err: fmt.Errorf("multistream: session 3: stat temp: %w", multistream.ErrRemoteTempMismatch)})
+	on(multistream.SessionEvent{Kind: multistream.EventSessionLost, Session: 1, Err: errors.New("session ended")})
+	on(multistream.SessionEvent{Kind: multistream.EventDialFailed, Session: 5, Ramp: true, Background: true, Err: errors.New("no more sessions")})
+	out := stderr.String()
+	for _, want := range []string{
+		"catsync: native-large: a file could not use SFTP session 3 (multistream: session 3: stat temp: " + multistream.ErrRemoteTempMismatch.Error() + "); it continues on its other sessions",
+		"catsync: native-large: SFTP session 1 ended (session ended); it will not be reused",
+		"catsync: native-large: could not add SFTP session 5 (no more sessions); continuing with fewer sessions",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, out)
+		}
+	}
 }
