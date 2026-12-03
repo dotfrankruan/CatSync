@@ -72,7 +72,39 @@ var (
 	ErrInvalidConfig = errors.New("executor: invalid configuration")
 	// ErrNotResumable reports a run with no work left to resume.
 	ErrNotResumable = errors.New("executor: run is not resumable")
+	// ErrPlanningInterrupted reports a cancellation (signal, cancel, or
+	// caller deadline) that arrived before a plan existed. No run is
+	// recorded, so the next invocation plans afresh. The error also wraps
+	// the context error, so errors.Is(err, context.Canceled) holds.
+	ErrPlanningInterrupted = errors.New("executor: planning interrupted; no run was recorded")
 )
+
+// planningInterrupted classifies a planning-step error. It returns nil when
+// err is a genuine failure of the step, and an ErrPlanningInterrupted error
+// when the step failed because planning was cancelled: the caller's context
+// is done, or err itself carries context.Canceled. A cancelled step says
+// nothing about what the remote end supports, so it must never select a
+// fallback such as the conservative all-rsync plan.
+//
+// A context.DeadlineExceeded inside err while ctx is still live is an
+// internal timeout of the step (the remote end did not answer in time) and
+// stays a genuine failure.
+func planningInterrupted(ctx context.Context, step string, err error) error {
+	if err == nil {
+		return nil
+	}
+	cause := ctx.Err()
+	if cause == nil {
+		if !errors.Is(err, context.Canceled) {
+			return nil
+		}
+		cause = context.Canceled
+	}
+	if errors.Is(err, cause) {
+		return fmt.Errorf("%w (during %s): %w", ErrPlanningInterrupted, step, err)
+	}
+	return fmt.Errorf("%w (during %s): %w (%v)", ErrPlanningInterrupted, step, cause, err)
+}
 
 // Programs names the external executables. An empty field uses the default
 // program name resolved through PATH.
@@ -952,6 +984,9 @@ func (e *Executor) warnRunConnectionPeak(run *state.Run) {
 // planPhase performs discovery, manifest collection, and planning.
 func (e *Executor) planPhase(ctx context.Context) (*PlanOutcome, error) {
 	if _, err := e.ensureRemote(ctx); err != nil {
+		if ierr := planningInterrupted(ctx, "remote session setup", err); ierr != nil {
+			return nil, ierr
+		}
 		return nil, err
 	}
 	tools := e.detectTools()
@@ -959,6 +994,9 @@ func (e *Executor) planPhase(ctx context.Context) (*PlanOutcome, error) {
 	if e.cfg.direction() == target.RemoteToLocal {
 		root, file, entries, err := e.remote.SourceManifest(ctx)
 		if err != nil {
+			if ierr := planningInterrupted(ctx, "remote source discovery", err); ierr != nil {
+				return nil, ierr
+			}
 			return nil, err
 		}
 		if e.cfg.Mirror && file != "" {
@@ -1010,6 +1048,12 @@ func (e *Executor) planPhase(ctx context.Context) (*PlanOutcome, error) {
 	var dest map[string]discovery.RemoteEntry
 	known := false
 	m, mok, merr := e.remote.DestManifest(ctx)
+	// A cancelled manifest collection is not "manifest unavailable": the
+	// conservative plan it would select is a capability verdict, and
+	// recording it would make the resumed run use rsync for everything.
+	if ierr := planningInterrupted(ctx, "destination manifest collection", merr); ierr != nil {
+		return nil, ierr
+	}
 	switch {
 	case merr != nil && e.cfg.Backend == state.BackendMSCP:
 		// A forced native large-file transfer must never write a file whose
