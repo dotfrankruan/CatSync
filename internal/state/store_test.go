@@ -167,7 +167,10 @@ func TestLoadUnsupportedVersion(t *testing.T) {
 		t.Fatalf("MkdirAll: %v", err)
 	}
 	id := "20251018T120000Z-6666666666666666"
-	for _, version := range []int{0, 2, 99} {
+	// Version 2 is the journaled snapshot (see TestJournal*); it must name
+	// a journal, so a bare version-2 document is corrupt rather than
+	// unsupported.
+	for _, version := range []int{0, 3, 99} {
 		body := fmt.Sprintf(`{"version":%d,"id":%q}`, version, id)
 		if err := os.WriteFile(filepath.Join(s.Dir(), id+".json"), []byte(body), 0o600); err != nil {
 			t.Fatalf("write fixture: %v", err)

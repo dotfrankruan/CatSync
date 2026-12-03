@@ -6,6 +6,11 @@
 // same directory, fsynced, renamed into place, and the directory is synced
 // where the platform supports it.
 //
+// While a run executes, its task transitions are appended to
+// <dir>/<run-id>.journal instead of rewriting the document each time; Load
+// replays the journal over the document, and closing the journal folds it
+// back into a plain document. See Journal for the format and crash rules.
+//
 // A destination-scoped, nonblocking lock (see LockDestination) stops two
 // runs from writing the same remote tree at once. Locking and unlocking
 // never delete run state or user data; a stale lock left by a crashed
@@ -364,6 +369,20 @@ type Run struct {
 
 // validate checks the run schema invariants relied on by Load and Save.
 func (r *Run) validate() error {
+	if err := r.validateHeader(); err != nil {
+		return err
+	}
+	for i := range r.Tasks {
+		if err := r.Tasks[i].validate(); err != nil {
+			return fmt.Errorf("state: run %s: task %d (%s): %w", r.ID, i, r.Tasks[i].Path, err)
+		}
+	}
+	return nil
+}
+
+// validateHeader checks every run invariant except the per-task ones, so an
+// incremental save validates only the tasks it records.
+func (r *Run) validateHeader() error {
 	if r.Version != SchemaVersion {
 		return fmt.Errorf("%w: %d (this build writes %d)", ErrUnsupportedVersion, r.Version, SchemaVersion)
 	}
@@ -384,11 +403,6 @@ func (r *Run) validate() error {
 	}
 	if err := r.Config.validate(); err != nil {
 		return fmt.Errorf("state: run %s: %w", r.ID, err)
-	}
-	for i := range r.Tasks {
-		if err := r.Tasks[i].validate(); err != nil {
-			return fmt.Errorf("state: run %s: task %d (%s): %w", r.ID, i, r.Tasks[i].Path, err)
-		}
 	}
 	return nil
 }
