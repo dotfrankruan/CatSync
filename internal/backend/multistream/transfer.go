@@ -76,6 +76,10 @@ type TransferOptions struct {
 	// observeUsed, when set (tests only), receives the pool-wide indexes of
 	// the sessions whose handles carried data, once the copy has ended.
 	observeUsed func(sessions []int)
+	// observeLease, when set (tests only), receives the file's lease once
+	// the copy has ended, before the lease is released, so a test can read
+	// the sessions the pool assigned rather than those that carried data.
+	observeLease func(*Lease)
 }
 
 // RemoteIdentity is the immutable source identity used to prevent a fresh
@@ -388,6 +392,9 @@ func copyAndPublish(ctx context.Context, sourceAbs string, size uint64, mtime ti
 	stopJoin()
 	if opts.observeUsed != nil {
 		opts.observeUsed(pool.UsedSessions())
+	}
+	if opts.observeLease != nil {
+		opts.observeLease(lease)
 	}
 	if copyErr != nil {
 		pool.CloseAll()

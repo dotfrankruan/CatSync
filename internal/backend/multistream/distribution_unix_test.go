@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -762,9 +763,20 @@ func TestSessionPoolRampDialTimeoutStopsRamp(t *testing.T) {
 // TestRampUpNotSlowerThanEager is throughput-shaped: two files × 4 streams
 // over a pool of 8 sessions, where every login costs 100 ms and every
 // session moves at most 1 MiB/s. With progressive ramp-up both files must
-// end up using 4 exclusive sessions each, exactly like eager up-front
+// end up with 4 exclusive sessions each, exactly like eager up-front
 // dialing, and the stage must not be slower than eager dialing (it should
 // be faster, because data flows while sessions come up).
+//
+// Distribution is read from the pool (the sessions assigned to each lease
+// when its copy ends), not from the sessions that carried data. A session
+// assigned to a file joins through Lease.Follow, one handle at a time, and
+// the helper's rate limit lets a session that sat idle since its login
+// burst its unused budget: in eager mode sessions 0, 2, and 3 log in
+// hundreds of milliseconds before data flows, so file 0 can write all its
+// chunks before session 4's handle opens. That is a correct outcome (the
+// session was assigned and joined; there was no chunk left for it), so the
+// data-carrying sessions are only checked to be a subset of the assigned
+// ones.
 func TestRampUpNotSlowerThanEager(t *testing.T) {
 	if testing.Short() {
 		t.Skip("timing-shaped test")
@@ -774,8 +786,13 @@ func TestRampUpNotSlowerThanEager(t *testing.T) {
 		size           = 2 << 20
 		chunk          = 128 << 10
 	)
+	// fileSessions is one file's view of the pool when its copy ended.
+	type fileSessions struct {
+		assigned, used []int
+		live           int // live sessions in the pool at that moment
+	}
 	env := newTransferEnv(t, size, chunk)
-	run := func(t *testing.T, extra ...string) (time.Duration, [][]int) {
+	run := func(t *testing.T, extra ...string) (time.Duration, []fileSessions) {
 		t.Helper()
 		dir := t.TempDir()
 		knobs := append([]string{envRealServer + "=1", envDialDelayMS + "=100", fmt.Sprintf("%s=%d", envRateBps, 1<<20)}, extra...)
@@ -786,7 +803,7 @@ func TestRampUpNotSlowerThanEager(t *testing.T) {
 		if err := p.Warm(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		used := make([][]int, files)
+		seen := make([]fileSessions, files)
 		var wg sync.WaitGroup
 		errs := make(chan error, files)
 		for i := 0; i < files; i++ {
@@ -797,7 +814,14 @@ func TestRampUpNotSlowerThanEager(t *testing.T) {
 				opts.SFTP, opts.Pool = cfg, p
 				opts.Streams, opts.Workers = streams, streams
 				opts.CheckpointPath = filepath.Join(t.TempDir(), "ckpt")
-				opts.observeUsed = func(s []int) { used[i] = s }
+				opts.observeUsed = func(s []int) { seen[i].used = s }
+				opts.observeLease = func(l *Lease) {
+					// The lease is still held: the pool's invariants
+					// apply to it and to the other file's lease.
+					assertDistribution(t, p)
+					seen[i].assigned = sortedIndexes(l)
+					seen[i].live = p.Stats().Live
+				}
 				final := path.Join(env.remoteDir, fmt.Sprintf("%s-%d.bin", filepath.Base(dir), i))
 				if _, err := Transfer(context.Background(), env.sourceAbs, env.sourceRel, final, opts); err != nil {
 					errs <- err
@@ -813,29 +837,51 @@ func TestRampUpNotSlowerThanEager(t *testing.T) {
 		if err := p.Close(); err != nil {
 			t.Fatal(err)
 		}
-		return elapsed, used
+		return elapsed, seen
 	}
-	checkUsage := func(t *testing.T, mode string, used [][]int) {
+	checkSessions := func(t *testing.T, mode string, seen []fileSessions) {
 		t.Helper()
-		seen := map[int]bool{}
-		for i, u := range used {
-			if len(u) != streams {
-				t.Errorf("%s: file %d used sessions %v, want %d", mode, i, u, streams)
+		owner := map[int]int{}
+		for i, f := range seen {
+			// A file whose copy ends while the pool is full holds its whole
+			// share (4 of 8 over 2 files, and 4 once it is the only file).
+			// Under heavy load a progressive file can finish before the
+			// ramp is done; it then holds fewer, never more.
+			if f.live == files*streams && len(f.assigned) != streams {
+				t.Errorf("%s: file %d was assigned sessions %v with the pool full, want %d", mode, i, f.assigned, streams)
 			}
-			for _, s := range u {
-				if seen[s] {
-					t.Errorf("%s: session %d carried data for both files", mode, s)
+			if len(f.assigned) == 0 || len(f.assigned) > streams {
+				t.Errorf("%s: file %d was assigned sessions %v, want 1..%d", mode, i, f.assigned, streams)
+			}
+			for _, s := range f.assigned {
+				if prev, dup := owner[s]; dup {
+					t.Errorf("%s: session %d assigned to files %d and %d; sessions must be exclusive", mode, s, prev, i)
 				}
-				seen[s] = true
+				owner[s] = i
+			}
+			if len(f.used) == 0 {
+				t.Errorf("%s: file %d carried data on no session", mode, i)
+			}
+			for _, s := range f.used {
+				if !slices.Contains(f.assigned, s) {
+					t.Errorf("%s: file %d wrote through session %d, which was not assigned to it (%v)", mode, i, s, f.assigned)
+				}
 			}
 		}
 	}
-	eager, eagerUsed := run(t, envRejectBatch+"=1")
-	progressive, progUsed := run(t)
-	t.Logf("2 files × 4 streams, 100 ms logins, 1 MiB/s per session: eager %v (sessions %v), progressive %v (sessions %v)",
-		eager, eagerUsed, progressive, progUsed)
-	checkUsage(t, "eager", eagerUsed)
-	checkUsage(t, "progressive", progUsed)
+	eager, eagerSeen := run(t, envRejectBatch+"=1")
+	progressive, progSeen := run(t)
+	t.Logf("2 files × 4 streams, 100 ms logins, 1 MiB/s per session: eager %v (assigned/used %v), progressive %v (assigned/used %v)",
+		eager, eagerSeen, progressive, progSeen)
+	// The eager ramp dials every session before the first lease, so the
+	// pool is always full when a file ends.
+	for i, f := range eagerSeen {
+		if f.live != files*streams {
+			t.Errorf("eager: %d live sessions when file %d ended, want %d", f.live, i, files*streams)
+		}
+	}
+	checkSessions(t, "eager", eagerSeen)
+	checkSessions(t, "progressive", progSeen)
 	if limit := eager + eager/10; progressive > limit {
 		t.Errorf("progressive ramp-up took %v, eager dialing %v; want at most %v", progressive, eager, limit)
 	}
