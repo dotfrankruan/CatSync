@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -89,7 +91,49 @@ func setRemoteMtime(ctx context.Context, cfg SFTPConfig, p string, mtime time.Ti
 	if err != nil {
 		return err
 	}
-	return cfg.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stderr: cfg.Stderr})
+	// The remote stderr still reaches cfg.Stderr as before; the copy only
+	// feeds the error message.
+	var stderr strings.Builder
+	var w io.Writer = &stderr
+	if cfg.Stderr != nil {
+		w = io.MultiWriter(cfg.Stderr, &stderr)
+	}
+	if err := cfg.runAux(ctx, process.Spec{Name: argv[0], Args: argv[1:], Env: cfg.Env, Stderr: w}); err != nil {
+		return remoteTouchError(err, stderr.String())
+	}
+	return nil
+}
+
+// remoteTouchError explains a failed remote "touch -m -d @EPOCH". When the
+// remote command ran and exited non-zero, the message names the GNU
+// coreutils requirement, because BSD and macOS touch reject the @EPOCH
+// form. ssh's own failure (exit 255), a signal, or a cancelled context is
+// returned unchanged: touch may never have run.
+func remoteTouchError(err error, stderr string) error {
+	var exitErr *process.ExitError
+	if !errors.As(err, &exitErr) || exitErr.Code <= 0 || exitErr.Code == 255 {
+		return err
+	}
+	detail := ""
+	if line := lastLine(stderr); line != "" {
+		detail = " (" + line + ")"
+	}
+	return fmt.Errorf("%w: remote command 'touch -m -d @EPOCH' failed%s; "+
+		"the ssh transport needs GNU coreutils touch on the remote host, first in PATH for non-interactive ssh "+
+		"(BSD and macOS touch reject -d @EPOCH); the copied data stays in the remote temporary file, so "+
+		"'catsync resume' finishes without re-sending it once GNU touch is available, or use --transport daemon", err, detail)
+}
+
+// lastLine returns the last non-empty line of s, trimmed and bounded, so a
+// login banner before the tool's own message does not hide it.
+func lastLine(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	line := strings.TrimSpace(lines[len(lines)-1])
+	const maxLen = 200
+	if len(line) > maxLen {
+		line = strings.ToValidUTF8(line[:maxLen], "") + "..."
+	}
+	return line
 }
 
 // runAux runs one controlled command through cfg.RunAux, which applies the
