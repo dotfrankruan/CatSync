@@ -7,6 +7,9 @@ The release workflow runs the full check suite before publishing anything.
 ## Before tagging
 
 - [ ] `main` is green in CI.
+- [ ] `CHANGELOG.md` has a section for the new version, merged to `main`.
+  After the release is published, set its notes to that section (see
+  [Verify the release](#verify-the-release)).
 - [ ] For a direct-lifecycle change, real SSH acceptance passes:
 
 ```bash
@@ -48,6 +51,13 @@ gh run list --workflow=release.yml
 gh release view vX.Y.Z
 gh release download vX.Y.Z --pattern SHA256SUMS --clobber
 sha256sum -c SHA256SUMS
+```
+
+Replace the generated notes with the version's `CHANGELOG.md` section:
+
+```bash
+awk '/^## \[vX.Y.Z\]/{f=1;next} /^## \[/{f=0} f' CHANGELOG.md > /tmp/notes.md
+gh release edit vX.Y.Z --notes-file /tmp/notes.md
 ```
 
 `make release VERSION=vX.Y.Z` builds the same local archives if you need to

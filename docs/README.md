@@ -9,6 +9,7 @@ be skimmed first and read deeply only when needed.
 | 🏗️ [Architecture](architecture.md) | Understand planning, transfer backends, checkpoints, the daemon protocol, and the SSH lifecycle handoff. |
 | 📊 [Benchmark](benchmark.md) | See measured transport performance, real SSH handoff tests, and known limitations. |
 | 📦 [Releasing](releasing.md) | Tag a release, verify archives, or update Homebrew. |
+| 📝 [Changelog](../CHANGELOG.md) | What changed in each release. |
 
 Other useful files:
 
