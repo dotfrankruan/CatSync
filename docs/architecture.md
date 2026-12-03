@@ -232,7 +232,11 @@ progress survives re-batching.
 ### Native multistream
 
 The large-file backend speaks SFTP directly through `github.com/pkg/sftp`; no
-remote helper is required.
+CatSync helper runs on the remote. SFTP v3 carries only whole-second mtimes,
+so over the ssh transport the exact mtime is set with GNU `touch -m -d @EPOCH`
+and resume identity uses `test -ef` (and, for downloads, GNU `find -printf`);
+the daemon transport does both through RPCs. See
+[Remote requirements](usage.md#remote-requirements).
 
 1. Plan deterministic chunks and persist a local checkpoint before any remote
    write.

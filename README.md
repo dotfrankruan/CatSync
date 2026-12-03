@@ -101,9 +101,15 @@ go install github.com/dotfrankruan/CatSync/cmd/catsyncd@latest   # optional daem
 </details>
 
 **Requirements:** Go 1.26+ to build. At runtime CatSync uses the system
-`ssh`; `rsync` is needed for updated files and mirror sync. On the remote side:
-`sshd` with `sftp-server`, `rsync`, and GNU findutils. No remote daemon is
-required for the default transport.
+`ssh`; `rsync` is needed for updated files and mirror sync. On the remote side,
+the default ssh transport needs `sshd` with `sftp-server`, a POSIX shell, GNU
+findutils (`find -printf`), and GNU coreutils `touch` (`touch -d @EPOCH`), plus
+`rsync` for updated files, mirror sync, and small-file batches. BSD and macOS
+`find` and `touch` are not enough. No remote daemon is required for the default
+transport; the optional daemon transport needs `catsyncd` and `sftp-server`
+instead of the GNU tools. See
+[Remote requirements](docs/usage.md#remote-requirements) for each remote
+command and what fails without it.
 
 ## 🧭 Transport modes
 
