@@ -262,9 +262,12 @@ func cancelOnVerificationSave(nth int) (func(*Executor), <-chan struct{}) {
 				mu.Unlock()
 			}
 		}
-		store := e.store
-		e.saveFn = func(r *state.Run) error {
-			err := store.Save(r)
+		orig := e.saveFn
+		e.saveFn = func(r *state.Run) func() error {
+			// Staging runs with runMu held; the count is taken here, in
+			// save order, and the pause happens in the wait, after the
+			// save is durable and without the lock.
+			wait := orig(r)
 			mu.Lock()
 			hit := false
 			if inVerify {
@@ -272,13 +275,16 @@ func cancelOnVerificationSave(nth int) (func(*Executor), <-chan struct{}) {
 				hit = saves == nth
 			}
 			mu.Unlock()
-			if hit {
-				once.Do(func() { close(reached) })
-				// Let the cancellation land before the loop goes on, as a
-				// signal arriving during this save would.
-				time.Sleep(50 * time.Millisecond)
+			return func() error {
+				err := wait()
+				if hit {
+					once.Do(func() { close(reached) })
+					// Let the cancellation land before the loop goes on,
+					// as a signal arriving during this save would.
+					time.Sleep(50 * time.Millisecond)
+				}
+				return err
 			}
-			return err
 		}
 	}, reached
 }
@@ -400,9 +406,9 @@ func cancelOnStageSave(stageName string, nth int) (func(*Executor), <-chan struc
 				mu.Unlock()
 			}
 		}
-		store := e.store
-		e.saveFn = func(r *state.Run) error {
-			err := store.Save(r)
+		orig := e.saveFn
+		e.saveFn = func(r *state.Run) func() error {
+			wait := orig(r)
 			mu.Lock()
 			hit := false
 			if in {
@@ -410,11 +416,14 @@ func cancelOnStageSave(stageName string, nth int) (func(*Executor), <-chan struc
 				hit = saves == nth
 			}
 			mu.Unlock()
-			if hit {
-				once.Do(func() { close(reached) })
-				time.Sleep(50 * time.Millisecond)
+			return func() error {
+				err := wait()
+				if hit {
+					once.Do(func() { close(reached) })
+					time.Sleep(50 * time.Millisecond)
+				}
+				return err
 			}
-			return err
 		}
 	}, reached
 }
