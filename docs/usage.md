@@ -29,11 +29,86 @@ See the [README](../README.md#-install) for archive and `go install` options.
 | | |
 | --- | --- |
 | Local | `ssh`; `rsync` for updated files, mirror sync, and parallel small-file batches. |
-| Remote | POSIX shell, GNU findutils, and `sshd` with `sftp-server`; `rsync` when updates, mirror sync, or parallel small-file batches are needed. |
-| Native uploads | OpenSSH ≥ 9.0 `sftp-server` and GNU coreutils. |
-| Default daemon | Not required. Only install `catsyncd` for `--transport daemon`. |
+| Remote, `--transport ssh` (default) | `sshd` with `sftp-server`, a POSIX `sh`, GNU `find` (findutils) and GNU `touch` (coreutils) first in `PATH`; `rsync` when updates, mirror sync, or parallel small-file batches are needed. |
+| Remote, `--transport daemon` | `catsyncd` and `sftp-server`; `rsync` when the plan needs it. No GNU tools. |
 
-Run `catsync doctor` to check the local tools.
+See [Remote requirements](#remote-requirements) for every remote command and
+what fails without it. Run `catsync doctor` to check the local tools; it does
+not connect to the remote host.
+
+## Remote requirements
+
+With `--transport ssh` (the default), CatSync runs short shell commands on the
+remote host through `ssh`, so the remote login shell must accept POSIX `sh`
+syntax (`if [ ... ]`, `$(...)`, `${var%% *}`). With `--transport daemon`,
+`catsyncd` does the same work in Go through RPCs, and the only remote shell
+command is the bootstrap.
+
+| Remote command (ssh transport) | Used for | Tool requirement | Daemon transport |
+| --- | --- | --- | --- |
+| `find DIR -type f -printf '%P\0%s\0%T@\0'` | Upload destination manifest: planning, verification, resume reconciliation | **GNU find** (`-printf`) | `/v1/manifest` RPC |
+| `find DIR -mindepth 1 ! -type d -printf ...` or `find FILE -maxdepth 0 ! -type d -printf ...`, after `printf` | Download source discovery and source rechecks | **GNU find** (`-printf`) | `/v1/manifest` RPC |
+| `find FILE -maxdepth 0 -printf 'file\0%s\0%T@\0'` | Nanosecond source identity before and after each native download | **GNU find** (`-printf`) | `/v1/stat` RPC |
+| `touch -m -d @SECONDS.NANOS TEMP` | Exact mtime of each native upload, before publish | **GNU touch**. POSIX `-d` takes only an ISO 8601 date; BSD and macOS touch reject `@` | `/v1/metadata` RPC |
+| `test TEMP -ef FINAL` | Resume of a native upload whose final path already exists | `-ef` is not in POSIX.1-2017, but bash, dash, zsh, and BSD `sh` and `test` support it | `/v1/samefile` RPC |
+| `mkdir -p DIR...` | Parent directories of new files | POSIX | `/v1/mkdir` RPC |
+| `[ -L ]`, `[ -d ]`, `[ -e ]`, `mkdir -p --` | Destination root check for directory sources | POSIX | `/v1/stat` and `/v1/mkdir` RPCs |
+| `command -v sha256sum`, then `shasum`, `openssl`, `busybox` | SHA-256 tool detection for verification | POSIX | `catsyncd` hashes in Go |
+| `sha256sum < F`, `shasum -a 256 -b < F`, `openssl dgst -sha256 -r < F`, or `busybox sha256sum < F` | SHA-256 verification batches, with the first tool found | Any one of these | `/v1/hash` RPC |
+| `true catsync-no-prompt-probe` | BatchMode login probe before overlapping stages | POSIX | Not run |
+| `ssh -s sftp` subsystem | Native transfers; `hardlink@openssh.com` for no-clobber publish of uploads | OpenSSH `sftp-server` | `catsyncd` starts `sftp-server` itself |
+| `rsync --server ...`, started by the local rsync | Updated files, small-file batches, the `sync` mirror pass | `rsync`; `sync` passes `--acls --xattrs --hard-links` | `catsyncd` runs `rsync` on its exec channel |
+| `'catsyncd' serve --once --listen ADDR ...` | Daemon bootstrap; the direct bootstrap wraps it in `setsid -w` when `command -v setsid` finds it | — | `catsyncd`; `setsid` (util-linux, not on macOS) is optional |
+| `'catsyncd' probe --json` | `catsync daemon probe` | — | `catsyncd` |
+
+The hardlink check is not a shell command: CatSync reads the extensions the
+SFTP server advertises. `--ssh-mux` adds no remote commands; `ssh -G` and
+`ssh -O exit` run locally.
+
+### When a remote tool is missing (ssh transport)
+
+- **No GNU find** (for example BSD or macOS `find`). The remote prints
+  `find: -printf: unknown primary or operator` or similar.
+  - Uploads into a destination directory that does not exist yet plan
+    normally, because `find` only runs on an existing directory.
+  - Uploads into an existing directory warn
+    `remote manifest unavailable; planning conservatively (all files via rsync)`
+    and send every file through rsync. `--backend mscp` refuses to run.
+  - Verification (`--verify auto`, the default, `size`, or `sha256`) needs the
+    same manifest. The files are transferred, but the run fails with
+    `verification: executor: remote manifest collection failed` and every
+    verified task is marked failed. Only `--verify none` completes.
+  - `catsync resume` skips its reconciliation with a warning.
+  - Downloads fail before any transfer with
+    `remote source discovery failed`.
+- **No GNU touch.** Each native upload copies all its data, then fails before
+  publish. The remote's `touch: out of range or illegal time specification`
+  line appears on stderr, the run ends with `N task(s) failed`, and
+  `catsync status --verbose` shows the task error, which names GNU coreutils
+  touch. The final path is never created, so no file is published with a wrong
+  mtime. The remote temp (`.catsync-tmp-NAME-RANDOM`) and the local checkpoint
+  are kept. Every resume fails the same way until GNU `touch` is first in the
+  remote `PATH`; the next resume then publishes without re-sending the data.
+  Files routed to rsync are not affected.
+- **`test` without `-ef`.** Only matters on resume when a native upload's final
+  path exists. The task fails with `remote same-inode probe`; the existing
+  file is not touched.
+- **No SHA-256 tool.** `--verify auto` falls back to size checks and prints a
+  final warning; `--verify sha256` fails the verified tasks.
+- **No `hardlink@openssh.com`.** Native files that never started move to rsync;
+  started ones fail rather than publish without no-clobber.
+- **No remote `rsync`.** Stages that use rsync fail with rsync's own error.
+  CatSync only checks for the local `rsync` before planning.
+
+On a macOS remote, `brew install findutils coreutils` installs the GNU tools
+as `gfind` and `gtouch`. CatSync calls `find` and `touch`, so the plain-named
+`libexec/gnubin` directories must come first in the `PATH` that a
+non-interactive ssh command sees (for zsh, set it in `~/.zshenv`). Otherwise
+use `--transport daemon`, which needs none of these tools.
+
+CatSync does not fall back to `touch -t`: it has only whole-second precision,
+so the exact-mtime contract of native uploads (and their later skip as
+unchanged) would no longer hold.
 
 ## First transfer
 
@@ -541,6 +616,8 @@ bypasses SSH authentication.
 | `... task(s) were never transferred by any stage ...; run 'catsync resume'` | Some planned files were handed to a stage after it had run. The run failed instead of reporting completion; `catsync resume` transfers them. |
 | `parallel-rsync: the connection was closed before rsync logged in ...; starting the batch again` | The server dropped a login (for example sshd `MaxStartups`). The batch is retried up to twice; raise `MaxStartups` or lower `--jobs` if it keeps happening. |
 | `corrupt run state ... unknown field "transport"` | An older `catsync` in `PATH` is reading newer state. Check `command -v catsync` / `catsync version`; upgrade all clients sharing the state dir. |
+| `find: -printf: unknown primary or operator` (or similar) | The remote `find` is not GNU find, for example on macOS or BSD. Put GNU findutils first in the remote `PATH`, or use `--transport daemon`. See [Remote requirements](#when-a-remote-tool-is-missing-ssh-transport). |
+| `touch: out of range or illegal time specification`, then `set temp mtime: ... needs GNU coreutils touch` in `catsync status --verbose` | The remote `touch` rejects `-d @EPOCH` (BSD or macOS). The file is not published. Put GNU coreutils `touch` first in the remote `PATH`, then `catsync resume`; the copied data is not sent again. |
 | `sshd` or `sftp-server` missing | Fix the remote OpenSSH setup; CatSync never installs system tools. |
 | Daemon handoff did not detach | Remote lacks `setsid`, or the server is older. The warning explains the fallback. |
 
@@ -556,9 +633,10 @@ bypasses SSH authentication.
   estimates.
 - Default verification can fall back to size-only when the remote has no
   hashing utility. Use `--verify sha256` to make that fatal.
-- Remote discovery requires a POSIX shell and GNU findutils. A failed upload
-  destination manifest can fall back to rsync; failed remote source discovery
-  for downloads fails closed.
+- The ssh transport needs a POSIX shell, GNU findutils, and GNU coreutils
+  `touch` on the remote host. A failed upload destination manifest can fall
+  back to rsync, but verification then fails; remote source discovery for
+  downloads fails closed. See [Remote requirements](#remote-requirements).
 - QUIC on the public path can still hit the known quic-go decryption/idle
   timeout issue. Keep TCP or SSH if this matters.
 
