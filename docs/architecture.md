@@ -219,8 +219,14 @@ detached heartbeat RPCs, not on connection activity.
 The idle RPC connection holds one slot of the server's global `--max-conns`
 budget. It never blocks a data connection: when the budget is full, the
 server closes the least recently used idle RPC connection to admit the new
-one. It never closes an RPC connection with a request in progress, or an
-SFTP or exec connection. Before a direct-TCP transfer starts, the client
+one. Idle means no request bytes were read since the last response was
+written. A connection that never carried a request also counts once it is
+100 ms old: `net/http` pools such a connection when a dial finishes after
+another connection already served the request. If an RPC connection is
+about to become idle (its handler returned, or it is an unused connection
+younger than 100 ms), the server waits for it, at most 250 ms, before it
+refuses. It never closes an RPC connection with a request in progress, or
+an SFTP or exec connection. Before a direct-TCP transfer starts, the client
 checks that the planned SFTP and exec peak, plus `--jobs` + 1 control RPC
 connections (one per-file RPC per job, and one for sequential RPCs and the
 heartbeat), fits `--max-conns`. If it does not, the run fails with
@@ -237,7 +243,10 @@ explicit decision in `internal/daemon/rpc_replay.go`, with the reason a
 second run is safe. Today all nine routes are replayable: the read-only
 routes, `mkdir` (`MkdirAll`), `metadata` (absolute values), `handoff`
 (compare-and-swap), `heartbeat`, and `bye`. Streaming routes are retried
-only before the first response byte. A route without a decision is not
+only before the first response byte. `net/http` does not retry on a
+connection that was never reused, such as an unused pooled one, so the
+client replays a replayable route once itself in that case, if no
+response byte arrived. A route without a decision is not
 retried, and a test fails until one is added. The marker is a zero-length
 `Idempotency-Key` header, which `net/http` never sends.
 
