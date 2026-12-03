@@ -28,7 +28,8 @@ const (
 
 // Store persists runs beneath one state directory. Its methods are safe for
 // concurrent use; concurrent Saves of the same run are each atomic, with the
-// last rename winning.
+// last rename winning. A run is <id>.json plus, while a Journal is active or
+// after a crash, <id>.journal (see Journal).
 type Store struct {
 	dir string
 }
@@ -58,6 +59,12 @@ func (s *Store) runPath(id string) string {
 // run, and the directory is synced where the platform supports it. A crash
 // at any point leaves either the old or the new document, never a partial
 // one, and a failed Save removes its temporary file.
+//
+// Save writes the complete document, so it costs O(tasks) per call; the
+// executor persists task transitions through a Journal instead. The
+// document Save writes names no journal generation, so any journal beside
+// it is ignored from then on: a run must not be saved with Save while a
+// Journal for it is open.
 func (s *Store) Save(r *Run) error {
 	if r == nil {
 		return errors.New("state: cannot save a nil run")
@@ -72,6 +79,13 @@ func (s *Store) Save(r *Run) error {
 		return fmt.Errorf("state: encode run %s: %w", r.ID, err)
 	}
 	data = append(data, '\n')
+	return s.writeAtomic(s.runPath(r.ID), data, nil, "save")
+}
+
+// writeAtomic durably replaces path with data: temporary file in the state
+// directory, fsync, rename, best-effort directory sync. hooks (tests only)
+// can stop it just before the rename, under the point label+"-rename".
+func (s *Store) writeAtomic(path string, data []byte, hooks *journalHooks, label string) error {
 	if err := ensurePrivateDir(s.dir); err != nil {
 		return fmt.Errorf("state: create state directory: %w", err)
 	}
@@ -98,8 +112,14 @@ func (s *Store) Save(r *Run) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("state: close temporary file: %w", err)
 	}
-	if err := os.Rename(tmpName, s.runPath(r.ID)); err != nil {
-		return fmt.Errorf("state: rename run %s into place: %w", r.ID, err)
+	if err := hooks.hit(label + "-rename"); err != nil {
+		// A simulated crash leaves the temporary file behind, as a real
+		// one would.
+		committed = true
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("state: rename %s into place: %w", filepath.Base(path), err)
 	}
 	committed = true
 	// Best effort: fsync the directory so the rename itself survives a
@@ -137,43 +157,71 @@ func (s *Store) Load(id string) (*Run, error) {
 		}
 		return nil, fmt.Errorf("state: read run %s: %w", id, err)
 	}
-	return decodeRun(id, data)
+	r, gen, err := decodeRun(id, data)
+	if err != nil {
+		return nil, err
+	}
+	if gen != "" {
+		if err := s.replayJournal(r, gen); err != nil {
+			return nil, err
+		}
+		if err := r.validate(); err != nil {
+			return nil, fmt.Errorf("%w: %s: after journal replay: %v", ErrCorrupt, id, err)
+		}
+	}
+	return r, nil
 }
 
 // decodeRun parses and validates one run document. The schema version is
 // checked before strict decoding so a future format reports a clear
-// unsupported-version error instead of an unknown-field failure.
-func decodeRun(id string, data []byte) (*Run, error) {
+// unsupported-version error instead of an unknown-field failure. A
+// version-JournalSchemaVersion snapshot also returns its journal
+// generation, which the caller must replay; the returned run is normalized
+// to SchemaVersion either way.
+func decodeRun(id string, data []byte) (*Run, string, error) {
 	var head struct {
 		Version int `json:"version"`
 	}
 	if err := json.Unmarshal(data, &head); err != nil {
-		return nil, fmt.Errorf("%w: %s: %v", ErrCorrupt, id, err)
+		return nil, "", fmt.Errorf("%w: %s: %v", ErrCorrupt, id, err)
 	}
-	if head.Version != SchemaVersion {
-		return nil, fmt.Errorf("%w: %s: version %d (this build understands %d)",
-			ErrUnsupportedVersion, id, head.Version, SchemaVersion)
+	if head.Version != SchemaVersion && head.Version != JournalSchemaVersion {
+		return nil, "", fmt.Errorf("%w: %s: version %d (this build understands %d and %d)",
+			ErrUnsupportedVersion, id, head.Version, SchemaVersion, JournalSchemaVersion)
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	var r Run
-	if err := dec.Decode(&r); err != nil {
-		return nil, fmt.Errorf("%w: %s: %v", ErrCorrupt, id, err)
+	var doc snapshotDoc
+	var target any = &doc.Run
+	if head.Version == JournalSchemaVersion {
+		target = &doc
+	}
+	if err := dec.Decode(target); err != nil {
+		return nil, "", fmt.Errorf("%w: %s: %v", ErrCorrupt, id, err)
 	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		if err == nil {
-			return nil, fmt.Errorf("%w: %s: trailing data after the run document", ErrCorrupt, id)
+			return nil, "", fmt.Errorf("%w: %s: trailing data after the run document", ErrCorrupt, id)
 		}
-		return nil, fmt.Errorf("%w: %s: trailing data: %v", ErrCorrupt, id, err)
+		return nil, "", fmt.Errorf("%w: %s: trailing data: %v", ErrCorrupt, id, err)
+	}
+	r := &doc.Run
+	gen := ""
+	if head.Version == JournalSchemaVersion {
+		if doc.Journal == nil || doc.Journal.Generation == "" {
+			return nil, "", fmt.Errorf("%w: %s: version %d snapshot names no journal", ErrCorrupt, id, head.Version)
+		}
+		gen = doc.Journal.Generation
+		r.Version = SchemaVersion
 	}
 	if r.ID != id {
-		return nil, fmt.Errorf("%w: %s: file holds run %s", ErrCorrupt, id, r.ID)
+		return nil, "", fmt.Errorf("%w: %s: file holds run %s", ErrCorrupt, id, r.ID)
 	}
 	if err := r.validate(); err != nil {
-		return nil, fmt.Errorf("%w: %s: %v", ErrCorrupt, id, err)
+		return nil, "", fmt.Errorf("%w: %s: %v", ErrCorrupt, id, err)
 	}
-	return &r, nil
+	return r, gen, nil
 }
 
 // ensurePrivateDir creates path and also tightens a pre-existing directory.
