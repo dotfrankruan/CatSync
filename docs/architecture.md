@@ -423,6 +423,14 @@ backend, status, checkpoint reference, attempts, and errors.
   orphan.
 - A run is completed only when no task is left pending or running (see the
   completion guard under [Stage overlap](#stage-overlap)).
+- The late phases (conservative rsync completions, mirror reconciliation,
+  verification) stop at an interrupt: verification checks it before every
+  per-file step, and a manifest, hash-tool probe, or hash batch cut short by
+  it fails no task. The unverified tasks are saved as pending with the
+  interruption note. On resume, a task whose destination already matches the
+  plan is marked completed directly only with `--verify none`; with any other
+  verify mode it goes back to the verification stage, so the size or SHA-256
+  check is redone instead of being skipped.
 - Resume repairs references on already-completed tasks and removes the
   checkpoint directory after a fully successful run.
 
