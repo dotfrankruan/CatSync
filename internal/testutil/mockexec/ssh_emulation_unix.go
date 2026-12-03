@@ -97,6 +97,13 @@ const EnvSFTPTrackLog = "MOCKEXEC_SFTP_TRACK_LOG"
 // a pool's concurrent background dials overlap in time.
 const EnvSFTPDialDelayMS = "MOCKEXEC_SFTP_DIAL_DELAY_MS"
 
+// EnvSFTPHoldFrom makes every SFTP subsystem invocation from the Nth on
+// (counted per EnvRecordDir under a file lock, so concurrent dials count
+// exactly) stay in its login until it is signalled. The pool then cannot
+// finish ramping on any machine speed, so a test can interrupt mid-ramp
+// deterministically.
+const EnvSFTPHoldFrom = "MOCKEXEC_SFTP_HOLD_FROM"
+
 // EnvSSHLoginLog appends "start <pid>"/"end <pid>" lines (the track_log
 // format) around every emulated login: an SFTP session from its start until
 // it answers the handshake (after EnvSFTPDialDelayMS), and a controlled
@@ -215,6 +222,13 @@ optionsDone:
 		// A dial aborted meanwhile (SIGTERM) still records the end of its
 		// login, however late in the login the signal lands.
 		span := beginLogin(os.Getenv(EnvSSHLoginLog))
+		if holdThisSFTPSession() {
+			// Never answer the handshake; leave only when the dial is
+			// aborted.
+			<-span.sigs
+			span.end()
+			return 143, true
+		}
 		if ms := envPositive(EnvSFTPDialDelayMS); ms > 0 {
 			// The login cost: the process is alive (and tracked) but has
 			// not answered the SFTP handshake yet.

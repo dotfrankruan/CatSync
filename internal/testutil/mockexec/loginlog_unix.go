@@ -3,8 +3,12 @@
 package mockexec
 
 import (
+	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -79,4 +83,33 @@ func (l *loginSpan) dieOnSignal() {
 		time.Sleep(time.Second)
 		os.Exit(128 + int(s))
 	}()
+}
+
+// holdThisSFTPSession reports whether this SFTP invocation is the
+// EnvSFTPHoldFrom-th or later in EnvRecordDir. The count is kept under an
+// exclusive flock, so concurrent dials each get a distinct number.
+func holdThisSFTPSession() bool {
+	from := envPositive(EnvSFTPHoldFrom)
+	dir := os.Getenv(EnvRecordDir)
+	if from <= 0 || dir == "" {
+		return false
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "sftp-hold-count"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return false
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	var count int
+	if data, err := io.ReadAll(f); err == nil {
+		count, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+	}
+	count++
+	if _, err := f.WriteAt([]byte(strconv.Itoa(count)+"\n"), 0); err != nil {
+		return false
+	}
+	return count >= from
 }
