@@ -296,8 +296,9 @@ type Journal struct {
 	f        *os.File   // open journal of generation gen; nil forces compaction
 	gen      string
 	seq      uint64
-	size     int64 // bytes in the journal file
-	snapSize int64 // bytes in the last snapshot
+	size     int64       // bytes in the journal file
+	snapSize int64       // bytes in the last snapshot
+	snapFile os.FileInfo // the snapshot this journal extends
 	// minCompact is the journal size below which compaction never runs
 	// (minCompactBytes; tests lower it).
 	minCompact int64
@@ -423,6 +424,14 @@ func (j *Journal) commit(batch []*journalPending) error {
 			base, start = q.full, i+1
 		}
 	}
+	if base == nil && j.f != nil && !j.snapshotIntact() {
+		// Another writer replaced the snapshot (for example a second
+		// process's LoadAndRecover listing every run): records appended
+		// now would extend a generation nobody reads. Rewrite the
+		// durable state as a new generation instead.
+		j.f.Close()
+		j.f = nil
+	}
 	if base == nil && (j.f == nil || j.durable == nil) {
 		if j.durable == nil {
 			return errors.New("state: journal has no base snapshot")
@@ -474,6 +483,13 @@ func (j *Journal) commit(batch []*journalPending) error {
 	return nil
 }
 
+// snapshotIntact reports whether the snapshot on disk is still the one this
+// journal's generation belongs to.
+func (j *Journal) snapshotIntact() bool {
+	fi, err := os.Stat(j.store.runPath(j.id))
+	return err == nil && j.snapFile != nil && os.SameFile(fi, j.snapFile)
+}
+
 // rollbackAppend best-effort truncates a failed append so no part of it is
 // replayed. The caller's failure handling also moves to a new generation.
 func (j *Journal) rollbackAppend() {
@@ -520,6 +536,10 @@ func (j *Journal) compact(base *Run) error {
 	if err := j.store.writeAtomic(j.store.runPath(j.id), data, j.hooks, "snapshot"); err != nil {
 		return err
 	}
+	snapFile, err := os.Stat(j.store.runPath(j.id))
+	if err != nil {
+		return fmt.Errorf("state: stat run %s: %w", j.id, err)
+	}
 	if err := j.hooks.hit("journal-create"); err != nil {
 		return err
 	}
@@ -539,6 +559,7 @@ func (j *Journal) compact(base *Run) error {
 	j.seq = 0
 	j.size = int64(len(header))
 	j.snapSize = int64(len(data))
+	j.snapFile = snapFile
 	j.durable = base
 	return nil
 }

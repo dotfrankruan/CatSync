@@ -639,3 +639,33 @@ func TestJournalRandomCrash(t *testing.T) {
 		}
 	}
 }
+
+// TestJournalSnapshotReplacedByAnotherWriter: when something else rewrites
+// the snapshot (another process's LoadAndRecover, which lists every run),
+// the journal notices and writes a new generation instead of appending
+// records that the replaced snapshot no longer reads.
+func TestJournalSnapshotReplacedByAnotherWriter(t *testing.T) {
+	s := newJournalStore(t)
+	r := journalRun("run-replaced", 5)
+	r.Tasks[0].Status = StatusRunning
+	j, _ := s.Journal(r.ID)
+	if err := j.Save(r); err != nil {
+		t.Fatal(err)
+	}
+	_, other, err := s.LoadAndRecover(r.ID)
+	if err != nil || !other {
+		t.Fatalf("LoadAndRecover = %v, %v; want a recovery save", other, err)
+	}
+	complete(r, 0)
+	complete(r, 1)
+	if err := j.Save(r); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Load(r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if logical(t, got) != logical(t, r) {
+		t.Fatal("commit after a replaced snapshot was lost")
+	}
+}
