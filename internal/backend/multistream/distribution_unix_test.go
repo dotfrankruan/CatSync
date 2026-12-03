@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -211,6 +212,29 @@ func sortedIndexes(l *Lease) []int {
 // size whose union is 0..total-1.
 func assertDisjointCover(t *testing.T, want, total int, leases ...*Lease) {
 	t.Helper()
+	all := make([]int, total)
+	for s := range all {
+		all[s] = s
+	}
+	assertDisjointCoverOf(t, want, all, leases...)
+}
+
+// liveIndexes returns the sorted indexes of the pool's live sessions.
+func liveIndexes(p *SessionPool) []int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]int, 0, len(p.live))
+	for _, s := range p.live {
+		out = append(out, s.index)
+	}
+	sort.Ints(out)
+	return out
+}
+
+// assertDisjointCoverOf: the leases hold disjoint session sets of the
+// wanted size whose union is exactly sessions.
+func assertDisjointCoverOf(t *testing.T, want int, sessions []int, leases ...*Lease) {
+	t.Helper()
 	seen := map[int]int{}
 	for i, l := range leases {
 		got := l.sessionIndexes()
@@ -224,10 +248,14 @@ func assertDisjointCover(t *testing.T, want, total int, leases ...*Lease) {
 			seen[s] = i
 		}
 	}
-	for s := 0; s < total; s++ {
+	for _, s := range sessions {
 		if _, ok := seen[s]; !ok {
 			t.Errorf("session %d is not used by any lease", s)
 		}
+		delete(seen, s)
+	}
+	for s := range seen {
+		t.Errorf("session %d is held by a lease but is not one of %v", s, sessions)
 	}
 }
 
@@ -305,6 +333,106 @@ func TestPoolDistributionFullPoolExclusive(t *testing.T) {
 			assertDisjointCover(t, streams, files*streams, leases...)
 			for _, l := range leases {
 				l.Release()
+			}
+		})
+	}
+}
+
+// TestPoolDistributionEagerExclusive pins the eager (prompting) ramp's
+// distribution: with the BatchMode probe (session 1) rejected, sessions 0
+// and 2..8 are dialed in the foreground, and 2 files × 4 streams get 4
+// exclusive sessions each that together cover all 8 live sessions. That
+// holds both when the files acquire after Warm and when they ask while the
+// eager sessions are still arriving: eager mode grants no file lease until
+// every session is up, so no file can be handed a partial pool.
+func TestPoolDistributionEagerExclusive(t *testing.T) {
+	const files, streams = 2, 4
+	wantLive := []int{0, 2, 3, 4, 5, 6, 7, 8}
+	for _, expect := range []bool{false, true} {
+		t.Run(fmt.Sprintf("AfterWarm/ExpectLeases=%v", expect), func(t *testing.T) {
+			dir := t.TempDir()
+			p := newTestPool(t, context.Background(), helperConfig(t, dir, envRejectBatch+"=1"), files*streams)
+			defer p.Close()
+			if expect {
+				p.ExpectLeases(files, files)
+			}
+			if err := p.Warm(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := liveIndexes(p); fmt.Sprint(got) != fmt.Sprint(wantLive) {
+				t.Fatalf("live sessions after eager Warm = %v, want %v", got, wantLive)
+			}
+			var leases []*Lease
+			for i := 0; i < files; i++ {
+				l, err := p.Acquire(context.Background(), streams)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := sortedIndexes(l); len(got) != streams {
+					t.Errorf("file %d got sessions %v at Acquire, want %d", i, got, streams)
+				}
+				leases = append(leases, l)
+			}
+			assertDistribution(t, p)
+			assertDisjointCoverOf(t, streams, wantLive, leases...)
+			for _, l := range leases {
+				l.Release()
+			}
+		})
+		t.Run(fmt.Sprintf("WhileArriving/ExpectLeases=%v", expect), func(t *testing.T) {
+			dir := t.TempDir()
+			gate := filepath.Join(t.TempDir(), "gate")
+			// sftp-count: session 0 is 1, the rejected probe is not
+			// counted, sessions 2 and 3 are 2 and 3; session 4 (and every
+			// later one) waits for the gate.
+			cfg := helperConfig(t, dir, envRejectBatch+"=1", envGateFrom+"=4", envGate+"="+gate)
+			p := newTestPool(t, context.Background(), cfg, files*streams)
+			defer p.Close()
+			if expect {
+				p.ExpectLeases(files, files)
+			}
+			a, b := acquireAsync(p, streams), acquireAsync(p, streams)
+			waitFor(t, "sessions 0, 2, and 3", func() bool { return p.Stats().Established == 3 })
+			waitFor(t, "session 4 to wait at the gate", func() bool {
+				data, err := os.ReadFile(filepath.Join(dir, "sftp-count"))
+				return err == nil && strings.TrimSpace(string(data)) == "4"
+			})
+			// Sessions are still arriving: no file lease exists yet, so
+			// none can be granted a partial pool.
+			p.mu.Lock()
+			if n := len(p.fileLeasesLocked()); n != 0 || p.ready {
+				t.Errorf("eager pool has %d file leases (ready=%v) while sessions are still arriving, want none", n, p.ready)
+			}
+			p.mu.Unlock()
+			select {
+			case <-a:
+				t.Fatal("Acquire returned before the eager ramp finished")
+			case <-b:
+				t.Fatal("Acquire returned before the eager ramp finished")
+			default:
+			}
+			if err := os.WriteFile(gate, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			la, lb := recvLease(t, a), recvLease(t, b)
+			if got := liveIndexes(p); fmt.Sprint(got) != fmt.Sprint(wantLive) {
+				t.Fatalf("live sessions after the eager ramp = %v, want %v", got, wantLive)
+			}
+			assertDistribution(t, p)
+			assertDisjointCoverOf(t, streams, wantLive, la, lb)
+			la.Release()
+			lb.Release()
+			if err := p.Close(); err != nil {
+				t.Fatal(err)
+			}
+			argvs := sftpArgvs(t, dir)
+			if len(argvs) != files*streams+1 {
+				t.Fatalf("sftp dials = %d, want %d (first, probe, 7 eager)", len(argvs), files*streams+1)
+			}
+			for i, argv := range argvs {
+				if got, want := argvHasBatchMode(argv), i == 1; got != want {
+					t.Errorf("dial %d BatchMode = %v, want %v", i, got, want)
+				}
 			}
 		})
 	}
