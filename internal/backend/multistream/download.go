@@ -154,7 +154,7 @@ func copyAndPublishDownload(ctx context.Context, remoteSource string, mode os.Fi
 	}
 	stopJoin := lease.Follow(func(session int, c *sftp.Client) {
 		if err := readers.AddClient(c, session); err != nil && !errors.Is(err, ErrReaderPoolClosed) {
-			opts.SFTP.emit(opts.started, SessionEvent{Kind: EventHandleJoinFailed, Session: session, Err: err})
+			opts.reportJoinFailure(ctx, lease, session, err)
 		}
 	})
 	defer stopJoin()

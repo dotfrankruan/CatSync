@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/pkg/sftp"
+
+	"github.com/dotfrankruan/CatSync/internal/process"
 )
 
 // ErrSessionPoolClosed rejects Acquire after Close.
@@ -31,6 +34,9 @@ const (
 	EventSessionLost
 	// EventHandleJoinFailed: a file could not open its handle on a session
 	// that joined after the file started; the file continues without it.
+	// A failure caused by cancellation or Close, which close the sessions,
+	// is not reported; a handle that found the temp or source changed
+	// always is.
 	EventHandleJoinFailed
 	// EventFirstWrite: the first bytes of one file transfer were written.
 	EventFirstWrite
@@ -1326,7 +1332,8 @@ func leaseBefore(have, deficit, otherHave, otherDeficit int) bool {
 
 // Close stops dialing (aborting and reaping a dial in flight), tears every
 // session down, and waits for all pool goroutines. Leases must have been
-// released. It returns the first teardown error.
+// released. It returns the first teardown error, except one caused by the
+// cancellation of the pool's context (see teardownCausedByCancel).
 func (p *SessionPool) Close() error {
 	p.mu.Lock()
 	if p.closed {
@@ -1354,13 +1361,34 @@ func (p *SessionPool) Close() error {
 	p.mu.Unlock()
 	var first error
 	for i, s := range all {
-		if err := s.shutdown(); err != nil && first == nil && !lost[i] {
+		err := s.shutdown()
+		// p.ctx is cancelled here only from outside: p.stop runs below.
+		if err != nil && first == nil && !lost[i] && !(p.ctx.Err() != nil && teardownCausedByCancel(err)) {
 			first = err
 		}
 	}
 	p.stop()
 	p.watchWG.Wait()
 	return first
+}
+
+// teardownCausedByCancel reports whether a session's teardown error, seen
+// after the pool's context was cancelled, is the cancellation's doing:
+// cancellation closes every session's read end and terminates its process,
+// so the client and the process report closed pipes, a killed process, or
+// the context error. Survivors of the process-group cleanup and pipes held
+// open past the grace period are still real problems and stay reported.
+func teardownCausedByCancel(err error) bool {
+	return !errors.Is(err, process.ErrDescendantsAlive) && !errors.Is(err, exec.ErrWaitDelay)
+}
+
+// stopping reports whether the lease's pool is closing or its context has
+// ended. Both close the pool's sessions, so a failure on a session seen
+// once this holds is the teardown's doing, not the session's.
+func (l *Lease) stopping() bool {
+	l.p.mu.Lock()
+	defer l.p.mu.Unlock()
+	return l.p.closed || l.p.ctx.Err() != nil
 }
 
 // Lease is one transfer's share of a SessionPool. The clients it exposes
