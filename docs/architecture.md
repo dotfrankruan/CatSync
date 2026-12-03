@@ -415,8 +415,11 @@ backend, status, checkpoint reference, attempts, and errors.
 - On startup, interrupted `running` tasks become `pending`. Before work, the
   executor revalidates the source and destination; a changed source fails the
   task instead of copying it.
-- State writes use temp-file + rename. Batch running-intent is one atomic save;
-  cancellation is checked before launch.
+- Run state is a snapshot plus an append-only journal (see
+  [Run-state journal](#run-state-journal)). Snapshots use temp-file + rename;
+  each save appends one checksummed journal record. A save returns only after
+  its record is fsynced. Batch running-intent is one record; cancellation is
+  checked before launch.
 - A completion is persisted before its checkpoint is retired (for native
   tasks, also before the temp the checkpoint names is removed). Crash
   recovery therefore sees either a live checkpoint reference or a harmless
@@ -444,6 +447,63 @@ Run-state compatibility is one-way: new binaries read older additive state,
 but older binaries may reject fields written by a newer release. A failure
 like `unknown field "transport"` usually means an older `catsync` earlier in
 `PATH`, not a corrupt file.
+
+### Run-state journal
+
+Rewriting the whole run document after every task transition costs O(tasks)
+bytes and one fsync per save, so O(tasks²) bytes per run. The executor
+instead persists transitions through a per-run journal
+(`internal/state/journal.go`):
+
+- `<id>.json` is the snapshot. While a journal is active the snapshot has
+  `"version": 2` and names a random journal generation.
+- `<id>.journal` starts with a header naming its generation, followed by one
+  line per commit: the run header plus every task that changed since the
+  previous commit. Each line carries a CRC-32C of its payload.
+- Load reads the snapshot and, when the journal's generation matches,
+  replays the records in sequence. A journal with a different generation is
+  stale (its records are already in the snapshot) and is ignored. Replay
+  stops at the first damaged, torn, or out-of-sequence line. A damaged
+  header or a checksummed record that cannot apply is reported as corrupt.
+- **Group commit.** A save stages its change under `runMu` and then waits
+  for durability with `runMu` released. The first waiter writes and fsyncs
+  every queued record at once; saves that arrive during that fsync share the
+  next one. A save never returns before its own record, and every record
+  staged before it, is durable. Every save-then-act rule above is unchanged:
+  the act happens after the save returns.
+- **Failure.** If a write or fsync fails, that commit and every commit
+  staged behind it fail (callers roll back in memory as before). The next
+  save writes a complete snapshot under a new generation, so bytes the
+  failed write may have left in the journal are never replayed.
+- **Snapshot replaced by another writer.** Before appending, a commit checks
+  that the snapshot is still the file its generation belongs to (same
+  inode). Another process listing runs can rewrite a running run's snapshot
+  through interrupted-state recovery. When that has happened, the commit
+  writes the durable state as a new generation instead of appending records
+  that nothing would read.
+- **Compaction.** Once the journal exceeds 1 MiB and twice the snapshot, the
+  durable state is written as a new snapshot generation (temp file, fsync,
+  rename), then a new journal replaces the old one. A crash between the two
+  steps leaves a snapshot whose generation matches no journal, which is
+  complete on its own. Total bytes written stay linear in the number of
+  changes.
+- **Close.** Before the destination lock is released, the executor writes
+  the durable state as a plain `"version": 1` document and removes the
+  journal. A run that completes, fails, or stops after one Ctrl-C or
+  SIGTERM therefore leaves the historical single-file format. Only a
+  process that is killed, loses power, or gets a second signal while running
+  leaves a version-2 snapshot and a journal behind.
+
+Compatibility. Version-1 files, including every run written before the
+journal existed, load and resume exactly as before; the first save of a
+resumed run writes a version-2 snapshot. An older binary that meets a
+version-2 snapshot fails safely: it reports `unsupported schema version`
+for that run and never resumes from the stale snapshot or touches the
+journal. Because `catsync status`, `resume` without an ID, and the
+automatic resume in `copy`/`sync` list every run, the older binary fails
+those commands while such a run exists. Running `catsync resume` with the
+newer binary finishes the run and leaves a version-1 document. Older
+binaries ignore `.journal` files, since they list only `*.json`.
 
 ## Daemon transport
 
