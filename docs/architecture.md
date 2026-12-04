@@ -754,7 +754,10 @@ Progress aggregates successful write-byte deltas from all active backends.
 Native multistream reports range writes; rsync reports per-batch progress.
 The display includes percentage, logical bytes, speed, elapsed, ETA/ETD,
 connection count, finished/checked/skipped files, and up to five active
-transfers. Logical progress is not a network-byte counter.
+transfers. Logical progress is not a network-byte counter. On a terminal,
+each line is cut to the window's width (read before every redraw) so a
+redraw never wraps; the final line shows the run's average speed instead of
+the current rate.
 
 Verification is a completion gate:
 
