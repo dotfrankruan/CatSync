@@ -85,7 +85,7 @@ git push   # only when you intend to publish the tap
 ```
 
 The rendered formula installs and tests both binaries. The tap is currently on
-v0.3.0 and expects every archive to include `catsyncd`.
+v0.3.1 and expects every archive to include `catsyncd`.
 
 ## Smoke test from the user side
 
