@@ -470,7 +470,13 @@ func (e *Executor) startProgress() {
 			baseline += e.nativeCompletedBytes(&task)
 		}
 	}
-	e.progress = progressui.NewWithBaseline(e.stderr, total, baseline, e.cfg.ProgressTerminal)
+	var width func() int
+	if e.cfg.ProgressTerminal {
+		// The raw stream, not the locked wrapper, so the terminal's size
+		// can be read.
+		width = progressui.TerminalWidth(e.cfg.Stderr)
+	}
+	e.progress = progressui.NewWithWidth(e.stderr, total, baseline, e.cfg.ProgressTerminal, width)
 	if e.effectiveTransport() == "daemon" {
 		e.progress.SetConnLabel("conns")
 	}

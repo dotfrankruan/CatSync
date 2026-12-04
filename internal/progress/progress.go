@@ -50,6 +50,9 @@ type Snapshot struct {
 	Files      []FileState
 	ETA        time.Duration
 	HasETA     bool
+	// Final marks the last snapshot of a run: Speed is then the average
+	// over the whole run, not the smoothed current rate.
+	Final bool
 }
 
 // fileProgress tracks one active transfer.
@@ -70,6 +73,7 @@ type Reporter struct {
 	w          io.Writer
 	total      uint64
 	done       uint64
+	baseline   uint64 // bytes already done when the reporter started
 	start      time.Time
 	lastSample time.Time
 	lastBytes  uint64
@@ -89,6 +93,10 @@ type Reporter struct {
 	stop       chan struct{}
 	stopped    chan struct{}
 	stopOnce   sync.Once
+	final      bool
+	// width reports the terminal's width in columns; 0 or nil means
+	// unknown, and lines are not truncated.
+	width func() int
 }
 
 // New starts a reporter. A nil writer disables reporting and returns nil.
@@ -100,6 +108,12 @@ func New(w io.Writer, total uint64, terminal bool) *Reporter {
 // known. A resumed transfer uses it so the bar, percentage, and ETA describe
 // the whole run instead of only the bytes this process moves.
 func NewWithBaseline(w io.Writer, total, baseline uint64, terminal bool) *Reporter {
+	return NewWithWidth(w, total, baseline, terminal, nil)
+}
+
+// NewWithWidth is NewWithBaseline for a terminal whose width is read by
+// width before every redraw (see SetWidth), including the first one.
+func NewWithWidth(w io.Writer, total, baseline uint64, terminal bool, width func() int) *Reporter {
 	if w == nil {
 		return nil
 	}
@@ -108,10 +122,11 @@ func NewWithBaseline(w io.Writer, total, baseline uint64, terminal bool) *Report
 	}
 	now := time.Now()
 	r := &Reporter{
-		w: w, total: total, done: baseline, start: now, lastSample: now, lastBytes: baseline,
+		w: w, total: total, done: baseline, baseline: baseline, start: now, lastSample: now, lastBytes: baseline,
 		phase: "starting", terminal: terminal, connLabel: "ssh conns",
 		files: make(map[string]*fileProgress),
 		stop:  make(chan struct{}), stopped: make(chan struct{}),
+		width: width,
 	}
 	r.draw(now, true)
 	go r.loop()
@@ -342,6 +357,18 @@ func (r *Reporter) Redraw() {
 	}
 }
 
+// SetWidth sets how the terminal's width is read before each redraw, so a
+// resized window is handled. A nil func or a result of 0 disables
+// truncation.
+func (r *Reporter) SetWidth(width func() int) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.width = width
+	r.mu.Unlock()
+}
+
 // Finish stops the ticker and prints a final snapshot. Success forces 100%;
 // failure preserves the last observed byte count.
 func (r *Reporter) Finish(success bool) {
@@ -351,6 +378,15 @@ func (r *Reporter) Finish(success bool) {
 	r.stopOnce.Do(func() { close(r.stop) })
 	<-r.stopped
 	r.mu.Lock()
+	// The final line reports the average rate over the run. Recomputing
+	// the smoothed rate here would divide the jump to 100% (bytes a
+	// backend did not report byte by byte) by the few milliseconds since
+	// the last tick, which showed rates like 5.0 TiB/s.
+	r.speed = 0
+	if elapsed := time.Since(r.start).Seconds(); elapsed > 0 && r.done > r.baseline {
+		r.speed = float64(r.done-r.baseline) / elapsed
+	}
+	r.final = true
 	if success {
 		r.done = r.total
 		r.phase = "completed"
@@ -390,7 +426,7 @@ func (r *Reporter) draw(now time.Time, force bool) {
 		return
 	}
 	dt := now.Sub(r.lastSample).Seconds()
-	if dt > 0 {
+	if dt > 0 && !r.final {
 		instant := float64(r.done-r.lastBytes) / dt
 		if r.speed == 0 {
 			r.speed = instant
@@ -423,8 +459,9 @@ func (r *Reporter) snapshotLocked(now time.Time) Snapshot {
 		Elapsed: now.Sub(r.start), Phase: r.phase, Terminal: r.terminal,
 		Conns: r.conns, ConnLabel: r.connLabel, FilesDone: r.filesDone,
 		Checked: r.checked, Skipped: r.skipped, FilesTotal: r.totalFiles,
+		Final: r.final,
 	}
-	if r.speed > 0 && r.done < r.total {
+	if r.speed > 0 && r.done < r.total && !r.final {
 		snap.ETA = time.Duration(float64(r.total-r.done)/r.speed) * time.Second
 		snap.HasETA = true
 	}
@@ -450,6 +487,16 @@ func (r *Reporter) render(snap Snapshot) {
 			fmt.Fprintln(r.w, line)
 		}
 		return
+	}
+	// A line wider than the terminal wraps onto extra rows that the
+	// cursor-up below does not count, so each redraw would leave the
+	// earlier rows behind. Cut every line to fit.
+	if r.width != nil {
+		if cols := r.width(); cols > 1 {
+			for i, line := range lines {
+				lines[i] = truncateCells(line, cols-1)
+			}
+		}
 	}
 	// Move back to the first line of the previous block, then rewrite.
 	if r.drawnLines > 1 {
@@ -510,8 +557,12 @@ func formatSnapshot(s Snapshot) []string {
 		etaText = duration(s.ETA)
 		etdText = time.Now().Add(s.ETA).Format("15:04:05")
 	}
-	header := fmt.Sprintf("[%s] %6.2f%%  %s/%s  Current Speed %s/s  Elapsed %s  ETA %s  ETD %s  %s",
-		bar, fraction*100, bytes(s.Done), bytes(s.Total), bytes(uint64(s.Speed)),
+	speedLabel := "Current Speed"
+	if s.Final {
+		speedLabel = "Average Speed"
+	}
+	header := fmt.Sprintf("[%s] %6.2f%%  %s/%s  %s %s/s  Elapsed %s  ETA %s  ETD %s  %s",
+		bar, fraction*100, bytes(s.Done), bytes(s.Total), speedLabel, bytes(uint64(s.Speed)),
 		duration(s.Elapsed), etaText, etdText, s.Phase)
 	label := s.ConnLabel
 	if label == "" {
