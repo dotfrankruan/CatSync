@@ -4,6 +4,32 @@ All notable changes to CatSync are listed here. Versions follow
 [Semantic Versioning](https://semver.org/); before 1.0, a minor version may
 change behavior.
 
+## [v0.3.1] — 2026-12-04
+
+Display fixes for the progress line. Transfers, state and exit codes are
+unchanged from v0.3.0.
+
+### Bug fixes
+
+- **The "files N/M done" counter missed files sent by rsync.** *(#23)*
+  - Only files sent over SFTP were counted. A run with 107 small files
+    (parallel-rsync) and 10 large files ended with `files 10/117 done`, even
+    though all 117 were transferred and the summary said `completed 117`.
+  - Files sent by the parallel-rsync batches and the conservative rsync
+    stage are now counted when their transfer finishes, the same point at
+    which SFTP files are counted.
+  - Present since the counter was added, so v0.2.0 and v0.3.0 are affected.
+- **Progress frames ran together on narrow terminals.** *(#24)*
+  - A line wider than the terminal wrapped, and each redraw left the
+    wrapped rows behind.
+  - Every line is now cut to the terminal's width, read before each redraw
+    so resizing works. Wide characters and emoji count as two columns.
+- **The final line showed an impossible speed, such as
+  `Current Speed 5.0 TiB/s`.** *(#24)*
+  - The last frame divided bytes not yet reported by the milliseconds since
+    the previous tick.
+  - The final line now shows the run's `Average Speed`.
+
 ## [v0.3.0] — 2026-12-03
 
 This release reworks how CatSync opens and uses connections. A transfer
@@ -281,6 +307,7 @@ See the [v0.2.0 release](https://github.com/dotfrankruan/CatSync/releases/tag/v0
 
 First release. See the [v0.1.0 release](https://github.com/dotfrankruan/CatSync/releases/tag/v0.1.0).
 
+[v0.3.1]: https://github.com/dotfrankruan/CatSync/compare/v0.3.0...v0.3.1
 [v0.3.0]: https://github.com/dotfrankruan/CatSync/compare/v0.2.0...v0.3.0
 [v0.2.0]: https://github.com/dotfrankruan/CatSync/compare/v0.1.0...v0.2.0
 [v0.1.0]: https://github.com/dotfrankruan/CatSync/releases/tag/v0.1.0

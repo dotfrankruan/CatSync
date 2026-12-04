@@ -80,9 +80,9 @@ brew install catsync
 
 ```bash
 # macOS Apple silicon; replace the platform suffix as needed
-curl -LO https://github.com/dotfrankruan/CatSync/releases/download/v0.3.0/catsync_v0.3.0_darwin_arm64.tar.gz
-tar -xzf catsync_v0.3.0_darwin_arm64.tar.gz
-install -m 0755 catsync_v0.3.0_darwin_arm64/catsync ~/.local/bin/catsync
+curl -LO https://github.com/dotfrankruan/CatSync/releases/download/v0.3.1/catsync_v0.3.1_darwin_arm64.tar.gz
+tar -xzf catsync_v0.3.1_darwin_arm64.tar.gz
+install -m 0755 catsync_v0.3.1_darwin_arm64/catsync ~/.local/bin/catsync
 ```
 
 From source:
