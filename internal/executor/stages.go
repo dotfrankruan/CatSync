@@ -433,6 +433,11 @@ func (e *Executor) runSmallBatch(ctx, stageCtx context.Context, batch partition.
 			return out
 		}
 	}
+	// Files whose transfer finished count as done in the progress display,
+	// as the native stages count theirs; verification is counted
+	// separately ("checked").
+	transferred := 0
+	defer func() { e.progressCompletedFiles(transferred) }()
 	for _, t := range active {
 		if e.run.Config.Direction.Effective() != state.DirectionRemoteToLocal {
 			ok, rerr := e.recheckAfter(t)
@@ -450,6 +455,7 @@ func (e *Executor) runSmallBatch(ctx, stageCtx context.Context, batch partition.
 				return out
 			}
 		}
+		transferred++
 	}
 	return out
 }
@@ -679,6 +685,9 @@ func (e *Executor) rsyncStage(ctx context.Context) error {
 			return err
 		}
 	}
+	// Counted as done in the progress display like the other stages.
+	transferred := 0
+	defer func() { e.progressCompletedFiles(transferred) }()
 	for _, t := range active {
 		// One recheck and, without verification, one durable save per
 		// file: stop at an interrupt. The files not reached stay running,
@@ -701,6 +710,7 @@ func (e *Executor) rsyncStage(ctx context.Context) error {
 				return cerr
 			}
 		}
+		transferred++
 	}
 	return nil
 }

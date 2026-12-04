@@ -560,6 +560,14 @@ func (e *Executor) progressFileDone(label string, countFiles int) {
 	e.progress.CompletedFiles(countFiles)
 }
 
+// progressCompletedFiles counts n finished file transfers in the display,
+// for stages without a per-file entry (rsync batches).
+func (e *Executor) progressCompletedFiles(n int) {
+	if e.progress != nil {
+		e.progress.CompletedFiles(n)
+	}
+}
+
 // progressChecked counts verified files in the display.
 func (e *Executor) progressChecked(n int) {
 	if e.progress != nil {
