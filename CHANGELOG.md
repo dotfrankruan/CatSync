@@ -8,6 +8,25 @@ change behavior.
 
 ### Bug fixes
 
+- **`--transport daemon` ignored an ssh_config host alias for direct data.**
+  - The SSH bootstrap used the alias correctly, but the direct mTLS data
+    sockets asked DNS for it and failed with `lookup <alias>: no such host`.
+  - Direct daemon runs now read the effective `HostName` with `ssh -G`
+    (without connecting); explicit `--daemon-addr` and IP literals are
+    unchanged. Proxy settings are called out because the direct data socket
+    does not use SSH's proxy chain.
+- **rsync byte progress stayed at 0 B on current rsync progress2 output,
+  and files stayed at 0 until a whole 2000-file batch finished.**
+  - rsync 3.5.2 emits `3,000,000B 100%` (with a thousands separator and a
+    `B` suffix) even without `-h`; the parser only accepted bare integers, so
+    every --info=progress2 line was discarded as unrecognized.
+  - Byte fields now accept comma-grouped integers and byte units. The xfr#
+    counter gives live per-file completion; when a batch exits, the display
+    reconciles that optimistic count against the final post-transfer count
+    (including cancelled/failed siblings).
+- **CI vulnerability scan / toolchain refresh.**
+  - Updated the toolchain to go1.26.12 and golang.org/x/net to v0.64.0 for
+    the Go standard-library and HTTP/2 fixes reported by govulncheck.
 - **A pure small-file transfer could fail every parallel-rsync batch at once
   and report them as separate rsync failures.**
   - When only `parallel-rsync` had work (for example 42k small files and no

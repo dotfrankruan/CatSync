@@ -33,6 +33,15 @@ type Settings struct {
 	ConnectTimeout string
 }
 
+// HostInfo is the effective destination address OpenSSH resolves for an
+// endpoint. CatSync's data plane dials the daemon directly, outside the SSH
+// transport, so an ssh_config alias must be resolved to its real HostName.
+type HostInfo struct {
+	HostName     string
+	ProxyJump    string
+	ProxyCommand string
+}
+
 // UserMaster reports whether ssh_config gives this host a ControlPath,
 // so plain ssh commands would use (or, with ControlMaster yes/auto,
 // create) the user's own master. ControlMaster=no with a ControlPath
@@ -58,8 +67,31 @@ func (c Config) probeArgs() []string {
 // OpenSSH that understands -G (6.8 or later), or ssh_config is broken;
 // callers then add no multiplexing options at all.
 func Probe(ctx context.Context, cfg Config) (Settings, error) {
-	if err := cfg.validate(); err != nil {
+	out, err := dump(ctx, cfg)
+	if err != nil {
 		return Settings{}, err
+	}
+	s, ok := parseSettings(strings.NewReader(out))
+	if !ok {
+		return Settings{}, errors.New("ssh -G printed no controlmaster setting; the ssh program does not look like OpenSSH")
+	}
+	return s, nil
+}
+
+// ResolveHost runs ssh -G and returns the effective HostName (and any proxy
+// directive) for cfg. It never connects. A command-line -p/endpoint and
+// ssh_config are applied by OpenSSH exactly as they will be for the bootstrap.
+func ResolveHost(ctx context.Context, cfg Config) (HostInfo, error) {
+	out, err := dump(ctx, cfg)
+	if err != nil {
+		return HostInfo{}, err
+	}
+	return parseHostInfo(strings.NewReader(out)), nil
+}
+
+func dump(ctx context.Context, cfg Config) (string, error) {
+	if err := cfg.validate(); err != nil {
+		return "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
@@ -67,18 +99,47 @@ func Probe(ctx context.Context, cfg Config) (Settings, error) {
 	stdout.limit = probeOutputLimit
 	var stderr limitedBuffer
 	stderr.limit = 4 << 10
-	err := process.Run(ctx, process.Spec{
+	if err := process.Run(ctx, process.Spec{
 		Name: cfg.program(), Args: cfg.probeArgs(), Env: cfg.Env,
 		Stdout: &stdout, Stderr: &stderr, GracePeriod: time.Second,
-	})
-	if err != nil {
-		return Settings{}, fmt.Errorf("ssh -G: %w%s", err, firstLineSuffix(stderr.String()))
+	}); err != nil {
+		return "", fmt.Errorf("ssh -G: %w%s", err, firstLineSuffix(stderr.String()))
 	}
-	s, ok := parseSettings(strings.NewReader(stdout.String()))
-	if !ok {
-		return Settings{}, errors.New("ssh -G printed no controlmaster setting; the ssh program does not look like OpenSSH")
+	return stdout.String(), nil
+}
+
+// parseHostInfo extracts the first effective hostname and proxy directives
+// from ssh -G output. A directive absent from the dump stays empty; OpenSSH
+// prints "none" for unset proxy settings.
+func parseHostInfo(r io.Reader) HostInfo {
+	var info HostInfo
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 4096), 64<<10)
+	for sc.Scan() {
+		key, val, ok := strings.Cut(strings.TrimSpace(sc.Text()), " ")
+		if !ok {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		if strings.EqualFold(val, "none") {
+			val = ""
+		}
+		switch strings.ToLower(key) {
+		case "hostname":
+			if info.HostName == "" {
+				info.HostName = val
+			}
+		case "proxyjump":
+			if info.ProxyJump == "" {
+				info.ProxyJump = val
+			}
+		case "proxycommand":
+			if info.ProxyCommand == "" {
+				info.ProxyCommand = val
+			}
+		}
 	}
-	return s, nil
+	return info
 }
 
 // parseSettings reads "key value" lines. ok reports whether the dump

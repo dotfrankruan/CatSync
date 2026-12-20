@@ -579,6 +579,14 @@ func (e *Executor) progressCompletedFiles(n int) {
 	}
 }
 
+// progressAdjustCompletedFiles reconciles files reported optimistically by
+// rsync's xfr# lines with the batch's final post-check count.
+func (e *Executor) progressAdjustCompletedFiles(n int) {
+	if e.progress != nil {
+		e.progress.AdjustCompletedFiles(n)
+	}
+}
+
 // progressChecked counts verified files in the display.
 func (e *Executor) progressChecked(n int) {
 	if e.progress != nil {

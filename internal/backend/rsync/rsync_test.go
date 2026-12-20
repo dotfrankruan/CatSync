@@ -100,6 +100,56 @@ func TestProgressWriterReportsDeltasAndForwardsOtherOutput(t *testing.T) {
 	}
 }
 
+func TestProgressWriterParsesRsync352BytesAndFiles(t *testing.T) {
+	var deltas []uint64
+	var files []int
+	var forwarded bytes.Buffer
+	w := &progressWriter{
+		forward:     &forwarded,
+		report:      func(n uint64) { deltas = append(deltas, n) },
+		reportFiles: func(n int) { files = append(files, n) },
+	}
+	// Verbatim shape from rsync 3.5.2 --info=progress2 --outbuf=L: the byte
+	// count has thousands separators and a B suffix even without -h.
+	for _, part := range []string{
+		"\r         32,768B   2%       0B/s    0:00:00  ",
+		"\r        400,000B  33%    367MB/s    0:00:00 (xfr#1, to-chk=2/4)",
+		"\r        800,000B  66%    767MB/s    0:00:00 (xfr#2, to-chk=1/4)",
+		"\r      1,200,000B 100%    584MB/s    0:00:00 (xfr#3, to-chk=0/4)",
+		"\r      1,200,000B 100%    584MB/s    0:00:00 (xfr#3, to-chk=0/4)\n",
+		"rsync warning: kept going\n",
+	} {
+		if _, err := w.Write([]byte(part)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.Flush()
+	wantBytes := []uint64{32768, 400000 - 32768, 400000, 400000}
+	if !reflect.DeepEqual(deltas, wantBytes) {
+		t.Errorf("byte deltas = %#v, want %#v", deltas, wantBytes)
+	}
+	if want := []int{1, 1, 1}; !reflect.DeepEqual(files, want) {
+		t.Errorf("file deltas = %#v, want %#v", files, want)
+	}
+	if got := forwarded.String(); got != "rsync warning: kept going\n" {
+		t.Errorf("forwarded = %q; progress lines must not leak as diagnostics", got)
+	}
+}
+
+func TestProgressWriterParsesHumanUnits(t *testing.T) {
+	for _, tc := range []struct {
+		token string
+		want  uint64
+	}{
+		{"0B", 0}, {"1,024", 1024}, {"32,768B", 32768}, {"1.5MiB", 1572864}, {"2.5MB", 2500000},
+	} {
+		got, ok := parseProgressBytes(tc.token)
+		if !ok || got != tc.want {
+			t.Errorf("parseProgressBytes(%q) = %d, %v; want %d, true", tc.token, got, ok, tc.want)
+		}
+	}
+}
+
 func TestMirrorCommandDownloadGolden(t *testing.T) {
 	cfg := MirrorConfig{
 		Direction: target.RemoteToLocal, SourceDir: "/srv/download",

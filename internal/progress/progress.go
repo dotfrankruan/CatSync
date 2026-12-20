@@ -291,11 +291,24 @@ func (r *Reporter) FileEnd(label string) {
 
 // CompletedFiles records n finished transfers.
 func (r *Reporter) CompletedFiles(n int) {
-	if r == nil || n <= 0 {
+	if n <= 0 {
+		return
+	}
+	r.AdjustCompletedFiles(n)
+}
+
+// AdjustCompletedFiles reconciles optimistic per-file progress (rsync's xfr#
+// counter) with the final post-transfer task count. A negative delta removes
+// files that were sent but later failed source revalidation or post-checks.
+func (r *Reporter) AdjustCompletedFiles(n int) {
+	if r == nil || n == 0 {
 		return
 	}
 	r.mu.Lock()
 	r.filesDone += n
+	if r.filesDone < 0 {
+		r.filesDone = 0
+	}
 	r.mu.Unlock()
 }
 

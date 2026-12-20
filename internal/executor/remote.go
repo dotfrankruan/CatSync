@@ -522,6 +522,10 @@ func (e *Executor) ensureRemote(ctx context.Context) (remoteOps, error) {
 		return nil, fmt.Errorf("%w: unknown daemon transport %q", ErrInvalidConfig, e.daemonTransport())
 	}
 	endpoint := e.remoteEndpoint()
+	dataHost := endpoint.Host
+	if e.daemonBootstrap() == "direct" {
+		dataHost = e.daemonDataHost(ctx, endpoint)
+	}
 	listen, daemonAddr, forwardLocalPort, err := e.daemonBootstrapTargets()
 	if err != nil {
 		return nil, err
@@ -541,7 +545,7 @@ func (e *Executor) ensureRemote(ctx context.Context) (remoteOps, error) {
 	client, err := daemon.Bootstrap(ctx, daemon.BootstrapConfig{
 		Transport:      newDaemonControlTransport(opts),
 		Version:        "catsync",
-		Host:           endpoint.Host,
+		Host:           dataHost,
 		DaemonAddr:     daemonAddr,
 		DataTransport:  e.daemonTransport(),
 		Stderr:         e.stderr,
@@ -903,6 +907,40 @@ func applyDaemonOverrides(run *state.Run, cfg Config) {
 
 // daemonBootstrapTargets resolves the listen address, the client dial
 // address, and (for ssh-forward) the local forwarding port.
+// daemonDataHost returns the host the direct daemon data plane must dial.
+// The SSH bootstrap deliberately uses the original ssh_config alias; the
+// data sockets are not opened by ssh, so an alias such as "vps" would fail
+// DNS unless ssh -G's effective HostName is used instead. An explicit
+// --daemon-addr and IP literals need no lookup. Resolution is local and
+// never opens a network connection.
+func (e *Executor) daemonDataHost(ctx context.Context, endpoint target.Destination) string {
+	if e.daemonAddr() != "" {
+		return endpoint.Host
+	}
+	raw := strings.Trim(endpoint.Host, "[]")
+	if net.ParseIP(raw) != nil {
+		return endpoint.Host
+	}
+	cfg := sshmux.Config{
+		Program: e.progs.ssh(), User: endpoint.User, Host: endpoint.Host,
+		Port: e.effectivePort(), IPv6: e.effectiveIPv6(), Env: e.cfg.Env,
+	}
+	info, err := sshmux.ResolveHost(ctx, cfg)
+	if err != nil {
+		if ctx.Err() == nil {
+			e.warnf("could not resolve ssh_config hostname for %s; direct daemon data will dial the stated host: %v", endpoint.Host, err)
+		}
+		return endpoint.Host
+	}
+	if info.ProxyJump != "" || info.ProxyCommand != "" {
+		e.warnf("ssh_config routes %s through a proxy; the direct daemon data connection uses the resolved host %q without that proxy. Use --daemon-addr if the data port requires a different address, or --daemon-bootstrap ssh-forward to keep data inside SSH.", endpoint.Host, info.HostName)
+	}
+	if info.HostName == "" {
+		return endpoint.Host
+	}
+	return strings.Trim(info.HostName, "[]")
+}
+
 func (e *Executor) daemonBootstrapTargets() (listen, daemonAddr string, forwardPort int, err error) {
 	switch e.daemonBootstrap() {
 	case "direct":

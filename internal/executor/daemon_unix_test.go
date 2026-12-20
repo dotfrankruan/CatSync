@@ -23,6 +23,7 @@ import (
 	"github.com/dotfrankruan/CatSync/internal/daemon/protocol"
 	"github.com/dotfrankruan/CatSync/internal/state"
 	"github.com/dotfrankruan/CatSync/internal/target"
+	"github.com/dotfrankruan/CatSync/internal/testutil/mockexec"
 )
 
 // inProcDaemonTransport starts one real catsyncd Serve loop over pipes per
@@ -1158,5 +1159,60 @@ func TestDaemonPoolDialsWithinPendingHandshakeLimit(t *testing.T) {
 	}
 	if peak > limit {
 		t.Errorf("%d dials in flight at once, want at most %d", peak, limit)
+	}
+}
+
+// TestDaemonDirectResolvesSSHConfigHost covers a run whose destination is an
+// ssh_config alias. The bootstrap keeps the alias (ssh itself resolves it),
+// but the direct data sockets must dial ssh -G's effective HostName instead
+// of asking DNS for the alias.
+func TestDaemonDirectResolvesSSHConfigHost(t *testing.T) {
+	sftpPath := daemon.ResolveSFTPPath("")
+	if sftpPath == "" {
+		t.Skip("sftp-server is not installed")
+	}
+	h := newHarness(t)
+	tr := &inProcDaemonTransport{t: t, sftpPath: sftpPath, limits: protocol.Limits{
+		MaxSFTPConns: 8, MaxExecConns: 8, MaxControlConns: 8, MaxPendingHandshake: 8, MaxConns: 64,
+	}}
+	installDaemonTransport(t, tr)
+	local, remote := t.TempDir(), filepath.Join(t.TempDir(), "remote")
+	mtime := time.Unix(1_700_200_000, 111_222_333)
+	writeDaemonFile(t, filepath.Join(local, "big.bin"), 128<<10, mtime)
+	cfg := daemonTestConfig(t, target.LocalToRemote, local, remote, state.BackendMSCP, 1, 1)
+	cfg.Dest.Host = "vps-alias"
+	cfg.Programs = h.config().Programs
+	cfg.Env = append(h.nativeEnv(), mockexec.EnvSSHConfigDump+"=hostname 127.0.0.1\n")
+	var stderr bytes.Buffer
+	cfg.Stderr = &stderr
+	run, err := Sync(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Sync through alias: %v (stderr %q)", err, stderr.String())
+	}
+	if run.Status != state.StatusCompleted {
+		t.Fatalf("run = %s (%q)", run.Status, run.Error)
+	}
+	requireFileEqual(t, filepath.Join(local, "big.bin"), filepath.Join(remote, "big.bin"))
+	if strings.Contains(stderr.String(), "could not resolve") {
+		t.Errorf("resolver warning on successful alias run: %q", stderr.String())
+	}
+}
+
+func TestDaemonDataHostSkipsResolutionForExplicitAddrOrIP(t *testing.T) {
+	e := &Executor{cfg: Config{Dest: target.Destination{User: "u", Host: "alias", Path: "/d"}}, stderr: io.Discard, stdout: io.Discard}
+	// No usable ssh executable: if resolution were attempted this would run
+	// (and warn), but explicit addresses and IP literals must bypass it.
+	e.progs.SSH = "/definitely/missing/ssh"
+	if got := e.daemonDataHost(context.Background(), e.cfg.Dest); got != "alias" {
+		t.Errorf("unexpected fallback host = %q", got)
+	}
+	e.cfg.DaemonAddr = "127.0.0.1:43411"
+	if got := e.daemonDataHost(context.Background(), e.cfg.Dest); got != "alias" {
+		t.Errorf("explicit daemon address still tried to resolve: %q", got)
+	}
+	e2 := &Executor{cfg: Config{Dest: target.Destination{User: "u", Host: "127.0.0.1", Path: "/d"}}, stderr: io.Discard, stdout: io.Discard}
+	e2.progs.SSH = "/definitely/missing/ssh"
+	if got := e2.daemonDataHost(context.Background(), e2.cfg.Dest); got != "127.0.0.1" {
+		t.Errorf("IP literal host = %q", got)
 	}
 }

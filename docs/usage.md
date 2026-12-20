@@ -508,8 +508,10 @@ the run fails safely and can be resumed; CatSync does not re-authenticate a
 
 Remote prerequisites: `catsyncd`, `sftp-server`, and `rsync` when the plan needs
 it. Direct handoff additionally needs `setsid`; without it the client warns and
-keeps the SSH-bound lifecycle. Run `catsync daemon probe USER@HOST` for a
-read-only capability report.
+keeps the SSH-bound lifecycle. A direct run expands an ssh_config host alias to
+the effective `HostName` with `ssh -G` before dialing data; `--daemon-addr`
+overrides the address. Run `catsync daemon probe USER@HOST` for a read-only
+capability report.
 
 #### Security
 

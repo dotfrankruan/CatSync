@@ -32,6 +32,7 @@ import (
 	"sync"
 
 	"github.com/dotfrankruan/CatSync/internal/backend"
+	"github.com/dotfrankruan/CatSync/internal/bytesize"
 	"github.com/dotfrankruan/CatSync/internal/discovery"
 	"github.com/dotfrankruan/CatSync/internal/process"
 	"github.com/dotfrankruan/CatSync/internal/target"
@@ -89,6 +90,10 @@ type Config struct {
 	// Progress receives successful-byte deltas parsed from rsync progress2.
 	// When set, Command enables machine-stable progress output.
 	Progress func(uint64)
+	// FileProgress receives deltas of files completed by this rsync
+	// invocation, parsed from its xfr# counter. It lets a long batch show
+	// per-file completion before the whole batch exits.
+	FileProgress func(int)
 }
 
 // Command validates the configuration and returns the argument vector
@@ -242,7 +247,7 @@ func (c *Config) Run(ctx context.Context) error {
 	stdout := c.Stdout
 	var pw *progressWriter
 	if c.Progress != nil {
-		pw = &progressWriter{forward: c.Stdout, report: c.Progress}
+		pw = &progressWriter{forward: c.Stdout, report: c.Progress, reportFiles: c.FileProgress}
 		stdout = pw
 		defer pw.Flush()
 	}
@@ -262,11 +267,13 @@ func (c *Config) Run(ctx context.Context) error {
 // progressWriter consumes rsync --info=progress2 carriage-return records,
 // reports monotonic byte deltas, and forwards non-progress output.
 type progressWriter struct {
-	mu      sync.Mutex
-	buf     strings.Builder
-	last    uint64
-	forward io.Writer
-	report  func(uint64)
+	mu          sync.Mutex
+	buf         strings.Builder
+	last        uint64
+	lastFiles   int
+	forward     io.Writer
+	report      func(uint64)
+	reportFiles func(int)
 }
 
 func (w *progressWriter) Write(p []byte) (int, error) {
@@ -292,22 +299,65 @@ func (w *progressWriter) Flush() {
 	}
 }
 
+// parseProgressBytes reads the first field of an rsync progress2 record:
+// a comma-grouped integer, optionally with a byte unit (3,000,000B, 512KiB,
+// 1.5GiB) or a human-readable suffix. It must never use non-progress output.
+func parseProgressBytes(token string) (uint64, bool) {
+	token = strings.ReplaceAll(token, ",", "")
+	n, err := bytesize.Parse(token)
+	if err != nil {
+		return 0, false
+	}
+	return n.Bytes(), true
+}
+
+// consumeFiles reads the xfr# counter from a progress2 record. Each rsync
+// invocation counts from zero, so report only increments and ignore the
+// repeated final record. Missing markers (itemized-only or truncated lines)
+// simply produce no file count; byte accounting is independent.
+func (w *progressWriter) consumeFiles(line string) {
+	i := strings.Index(line, "xfr#")
+	if i < 0 {
+		return
+	}
+	i += len("xfr#")
+	j := i
+	for j < len(line) && line[j] >= '0' && line[j] <= '9' {
+		j++
+	}
+	if j == i {
+		return
+	}
+	n, err := strconv.Atoi(line[i:j])
+	if err != nil || n <= w.lastFiles {
+		return
+	}
+	if w.reportFiles != nil {
+		w.reportFiles(n - w.lastFiles)
+	}
+	w.lastFiles = n
+}
+
 func (w *progressWriter) consume(line string, delimiter byte) {
 	if strings.TrimSpace(line) == "" && delimiter == '\r' {
 		return
 	}
 	fields := strings.Fields(line)
 	if len(fields) >= 2 && strings.HasSuffix(fields[1], "%") {
-		n, err := strconv.ParseUint(strings.ReplaceAll(fields[0], ",", ""), 10, 64)
-		if err == nil {
+		// rsync 3.5.2 --info=progress2 prints a byte suffix even without
+		// --human-readable (for example "3,000,000B"), while older builds
+		// print a bare integer. Parse both forms; commas are thousands
+		// separators. The percent field is the reliable progress-line marker.
+		if n, ok := parseProgressBytes(fields[0]); ok {
 			if n > w.last && w.report != nil {
 				w.report(n - w.last)
 			}
 			if n > w.last {
 				w.last = n
 			}
-			return
 		}
+		w.consumeFiles(line)
+		return
 	}
 	if w.forward != nil {
 		fmt.Fprint(w.forward, line)
@@ -332,17 +382,18 @@ func withTrailingSlash(dir string) string {
 // succeeded; --delete-delay defers removals until rsync finishes its transfer
 // work.
 type MirrorConfig struct {
-	Program   string
-	Direction target.Direction
-	SourceDir string
-	Dest      target.Destination
-	SSH       backend.SSH
-	Rsh       string
-	DryRun    bool
-	Env       []string
-	Stdout    io.Writer
-	Stderr    io.Writer
-	Progress  func(uint64)
+	Program      string
+	Direction    target.Direction
+	SourceDir    string
+	Dest         target.Destination
+	SSH          backend.SSH
+	Rsh          string
+	DryRun       bool
+	Env          []string
+	Stdout       io.Writer
+	Stderr       io.Writer
+	Progress     func(uint64)
+	FileProgress func(int)
 }
 
 // Command validates and builds a full-tree mirror command.
@@ -397,7 +448,7 @@ func (c *MirrorConfig) Run(ctx context.Context) error {
 	}
 	stdout := c.Stdout
 	if c.Progress != nil {
-		pw := &progressWriter{forward: c.Stdout, report: c.Progress}
+		pw := &progressWriter{forward: c.Stdout, report: c.Progress, reportFiles: c.FileProgress}
 		defer pw.Flush()
 		stdout = pw
 	}

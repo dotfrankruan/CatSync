@@ -1,6 +1,7 @@
 package progress
 
 import (
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -144,5 +145,19 @@ func TestBaselineShapesTheWholeRun(t *testing.T) {
 	defer r2.Finish(false)
 	if got := r2.Done(); got != 100 {
 		t.Errorf("clamped Done = %d, want 100", got)
+	}
+}
+
+func TestCompletedFilesCanBeReconciledDown(t *testing.T) {
+	r := New(io.Discard, 10, false)
+	defer r.Finish(false)
+	r.CompletedFiles(3)
+	r.AdjustCompletedFiles(-2)
+	if got := r.Snapshot().FilesDone; got != 1 {
+		t.Fatalf("FilesDone = %d, want 1 after reconciliation", got)
+	}
+	r.AdjustCompletedFiles(-5)
+	if got := r.Snapshot().FilesDone; got != 0 {
+		t.Fatalf("FilesDone = %d, want clamped at 0", got)
 	}
 }
