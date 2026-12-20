@@ -769,15 +769,17 @@ func (e *Executor) gateLogin(ctx context.Context, fn func() error) error {
 // counted for 3 s only.
 var rsyncLoginHold = 3 * time.Second
 
-// rsyncLogin takes a login slot for one rsync batch while stages overlap
-// and returns the function that frees it (idempotent; a no-op when stages
-// do not overlap). The slot also frees itself after rsyncLoginHold.
+// rsyncLogin takes a login slot for one rsync batch and returns the function
+// that frees it (idempotent). Overlapping stages and standalone SSH
+// parallel-rsync runs both use a bounded gate; the daemon transport is a
+// no-op because its rsync uses the local rsh helper. The slot also frees itself
+// after rsyncLoginHold.
 func (e *Executor) rsyncLogin(ctx context.Context) (func(), error) {
-	ov := e.overlap
-	if ov == nil || ov.logins == nil {
+	gate := e.rsyncLoginGate()
+	if gate == nil {
 		return func() {}, nil
 	}
-	done, err := ov.logins.acquire(ctx)
+	done, err := gate.acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -786,6 +788,27 @@ func (e *Executor) rsyncLogin(ctx context.Context) (func(), error) {
 		timer.Stop()
 		done()
 	}, nil
+}
+
+// rsyncLoginGate returns the run-wide login gate for rsync batches. Overlapping
+// stages share ov.logins. A sequential run still has a parallel-rsync stage
+// that may launch many batches at once (for example 22 batches from 42k small
+// files), so SSH uses the same bounded gate even when no other stage overlaps.
+// The daemon transport's rsync batches use the local rsh agent and do not open
+// SSH logins, so they need no standalone gate.
+func (e *Executor) rsyncLoginGate() *loginGate {
+	if ov := e.overlap; ov != nil && ov.logins != nil {
+		return ov.logins
+	}
+	if e.effectiveTransport() != "ssh" {
+		return nil
+	}
+	e.standaloneLoginMu.Lock()
+	defer e.standaloneLoginMu.Unlock()
+	if e.standaloneLoginGate == nil {
+		e.standaloneLoginGate = newLoginGate(overlapSSHLogins)
+	}
+	return e.standaloneLoginGate
 }
 
 // firstWriteWriter calls first once, on the first non-empty write, and

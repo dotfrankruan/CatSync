@@ -267,7 +267,10 @@ launch:
 		if !r.started {
 			continue
 		}
-		if r.stderr != "" {
+		// A sibling cancelled because another batch failed is not another
+		// root-cause error. Its rsync stderr is just the termination signal;
+		// printing it for every in-flight batch buries the one real failure.
+		if r.stderr != "" && !r.cancelled {
 			e.warnf("parallel-rsync batch %d/%d stderr:\n%s", bi+1, len(results), r.stderr)
 		}
 		if r.err != nil {
@@ -467,20 +470,22 @@ const rsyncLoginRetries = 2
 
 var rsyncLoginBackoff = 500 * time.Millisecond
 
-// runRsyncBatch runs one rsync batch. While stages overlap it holds a slot
-// of the run-wide login limit for the batch's login (see rsyncLogin), and a
-// batch whose connection was dropped before the remote side sent anything
-// (droppedLogin: for example sshd's MaxStartups refusing a connection) is
-// started again up to rsyncLoginRetries times. That retry is a first
-// attempt again: with 0 bytes received the remote rsync never ran, so
-// nothing was written, and the batch's options are the same.
+// runRsyncBatch runs one rsync batch. It holds a slot of the run-wide login
+// limit for the batch's login (see rsyncLogin), and a batch whose connection
+// was dropped before the remote side sent anything (droppedLogin: for example
+// sshd's MaxStartups refusing a connection) is started again up to
+// rsyncLoginRetries times. That retry is a first attempt again: with 0 bytes
+// received the remote rsync never ran, so nothing was written, and the
+// batch's options are the same. This applies to a standalone parallel-rsync
+// stage as well as to overlapping stages; a pure small-file run has only that
+// stage, so it must not lose the protection.
 func (e *Executor) runRsyncBatch(ctx context.Context, cfg *rsync.Config, stdout, stderr *bytes.Buffer) error {
 	backoff := rsyncLoginBackoff
 	for attempt := 0; ; attempt++ {
 		stdout.Reset()
 		stderr.Reset()
 		err := e.runRsyncOnce(ctx, cfg, stdout)
-		if err == nil || ctx.Err() != nil || e.overlap == nil || attempt >= rsyncLoginRetries || !droppedLogin(err, stderr.String()) {
+		if err == nil || ctx.Err() != nil || attempt >= rsyncLoginRetries || !droppedLogin(err, stderr.String()) {
 			return err
 		}
 		e.warnf("parallel-rsync: the connection was closed before rsync logged in (%s); starting the batch again in %v", firstLine(stderr.String()), backoff)

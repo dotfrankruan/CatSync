@@ -378,6 +378,11 @@ type Executor struct {
 	// It is set before the stage goroutines start and cleared after they
 	// all returned.
 	overlap *overlapRun
+	// standaloneLoginMu guards standaloneLoginGate. A pure small-file run
+	// has no overlapRun, but its parallel rsync batches still share one ssh
+	// login limit so they cannot trip the server's MaxStartups.
+	standaloneLoginMu   sync.Mutex
+	standaloneLoginGate *loginGate
 	// forceSequential disables stage overlap (tests compare both orders).
 	forceSequential bool
 	// stageHook, when set by tests, observes stage boundaries.

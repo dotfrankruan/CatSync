@@ -635,3 +635,96 @@ func TestLoginGate(t *testing.T) {
 		t.Errorf("stats = %d in flight, peak %d; want 0, 2", inFlight, peak)
 	}
 }
+
+// TestStandaloneParallelRsyncRetriesDroppedLogin covers a run containing only
+// small files. planOverlap returns nil when just one backend has work, so
+// parallel-rsync runs by itself. A dropped SSH login before rsync receives
+// anything is still a transient login failure that must be retried, not a
+// whole-stage failure that cancels every sibling batch.
+func TestStandaloneParallelRsyncRetriesDroppedLogin(t *testing.T) {
+	requireSFTPServer(t)
+	old := rsyncLoginBackoff
+	rsyncLoginBackoff = 10 * time.Millisecond
+	t.Cleanup(func() { rsyncLoginBackoff = old })
+	h := newHarness(t)
+	h.writeSrc("small.txt", 10)
+	h.scriptSSHFreshDest(h.writeManifest("post", manifestContent()))
+	dropped := h.writeManifest("dropped", "Connection closed by 203.0.113.10 port 2222\n"+
+		"rsync: connection unexpectedly closed (0 bytes received so far) [sender]\n"+
+		"rsync error: unexplained error (code 255) at io.c(303) [sender=3.5.2]\n")
+	h.writeScript("rsync", "nth=1\nstderr_file="+dropped+"\nexit=255\n---\nexit=0\n")
+	cfg := h.configNative()
+	cfg.Verify = state.VerifyNone
+	var stderr bytes.Buffer
+	cfg.Stderr = &stderr
+	overlapped := false
+	run, err := syncWith(context.Background(), cfg, func(e *Executor) {
+		e.overlapDoneHook = func(int, int) { overlapped = true }
+	})
+	if err != nil {
+		t.Fatalf("Sync: %v (stderr %s)", err, stderr.String())
+	}
+	if overlapped {
+		t.Fatal("only one backend has work; stages should not overlap")
+	}
+	if run.Status != state.StatusCompleted {
+		t.Fatalf("run = %s (%q), want completed", run.Status, run.Error)
+	}
+	if got := len(toolInvocations(h.invocations(), "rsync")); got != 2 {
+		t.Errorf("rsync invocations = %d, want 2 (dropped + retried)", got)
+	}
+	if !strings.Contains(stderr.String(), "starting the batch again") {
+		t.Errorf("stderr = %q, want the retry warning", stderr.String())
+	}
+}
+
+// TestStandaloneRsyncLoginGate verifies that the pure small-file stage has
+// the same login limit as overlapping stages. Without it, --jobs 32 loads
+// dozens of simultaneous rsync SSH handshakes onto sshd's MaxStartups even
+// though no other stage has work.
+func TestStandaloneRsyncLoginGate(t *testing.T) {
+	old := rsyncLoginHold
+	rsyncLoginHold = time.Hour
+	t.Cleanup(func() { rsyncLoginHold = old })
+	e := &Executor{cfg: Config{Transport: "ssh"}}
+	if e.overlap != nil {
+		t.Fatal("test requires a standalone stage")
+	}
+	var releases []func()
+	for i := 0; i < overlapSSHLogins; i++ {
+		release, err := e.rsyncLogin(context.Background())
+		if err != nil {
+			t.Fatalf("login %d: %v", i, err)
+		}
+		releases = append(releases, release)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	if release, err := e.rsyncLogin(ctx); err == nil {
+		release()
+		t.Fatal("rsync login passed the standalone limit")
+	} else if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("blocked login error = %v, want deadline exceeded", err)
+	}
+	releases[0]()
+	releases[0]() // release is idempotent
+	next, err := e.rsyncLogin(context.Background())
+	if err != nil {
+		t.Fatalf("login after release: %v", err)
+	}
+	next()
+	for _, release := range releases[1:] {
+		release()
+	}
+	gate := e.rsyncLoginGate()
+	if inFlight, peak := gate.stats(); inFlight != 0 || peak != overlapSSHLogins {
+		t.Fatalf("standalone gate in flight = %d, peak = %d; want 0, %d", inFlight, peak, overlapSSHLogins)
+	}
+	if e.overlap != nil {
+		t.Fatal("standalone login gate created an overlap run")
+	}
+	d := &Executor{cfg: Config{Transport: "daemon"}}
+	if gate := d.rsyncLoginGate(); gate != nil {
+		t.Fatal("daemon transport should not gate its local rsync through SSH logins")
+	}
+}

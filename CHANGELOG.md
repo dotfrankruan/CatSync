@@ -4,6 +4,25 @@ All notable changes to CatSync are listed here. Versions follow
 [Semantic Versioning](https://semver.org/); before 1.0, a minor version may
 change behavior.
 
+## [Unreleased]
+
+### Bug fixes
+
+- **A pure small-file transfer could fail every parallel-rsync batch at once
+  and report them as separate rsync failures.**
+  - When only `parallel-rsync` had work (for example 42k small files and no
+    large files), stage overlap was off, so the SSH login limit and the
+    dropped-login retry were both off too. `--jobs 32` could launch 22 rsync
+    batches at once; one connection dropped before any bytes arrived, and the
+    fail-fast stage cancellation then sent SIGTERM/SIGHUP to every sibling.
+  - Standalone SSH parallel-rsync batches now use the same 4-at-a-time login
+    gate as overlapping stages, and a login dropped before any remote data
+    (exit 255, `0 bytes received so far`) is retried twice with backoff even
+    without overlap. A permanent failure still fails the stage safely and
+    leaves it resumable.
+  - Cancelled siblings no longer print their termination stderr as separate
+    errors; the original failing batch remains the reported cause.
+
 ## [v0.3.1] — 2026-12-04
 
 Display fixes for the progress line. Transfers, state and exit codes are
