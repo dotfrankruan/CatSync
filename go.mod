@@ -6,7 +6,7 @@ toolchain go1.26.12
 
 require (
 	github.com/pkg/sftp v1.13.13
-	github.com/quic-go/quic-go v0.66.0
+	github.com/quic-go/quic-go v0.67.0
 	golang.org/x/sys v0.50.0
 )
 
