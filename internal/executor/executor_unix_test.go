@@ -1055,8 +1055,19 @@ func TestSyncInterruptionLeavesResumableState(t *testing.T) {
 	cfg.Backend = state.BackendRsync
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Interrupt once the (30 s) rsync is really running. A fixed 200 ms
+	// delay could land before rsync started on a slow CI host; the resume
+	// then ran the 30 s script itself and made only one invocation.
 	go func() {
-		time.Sleep(200 * time.Millisecond)
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			if invs, err := mockexec.ReadInvocations(h.logPath); err == nil && len(toolInvocations(invs, "rsync")) > 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
 		cancel()
 	}()
 	run, err := Sync(ctx, cfg)
@@ -1065,6 +1076,9 @@ func TestSyncInterruptionLeavesResumableState(t *testing.T) {
 	}
 	if run.Status != state.StatusFailed {
 		t.Errorf("run status = %s, want failed (interrupted)", run.Status)
+	}
+	if got := toolInvocations(h.invocations(), "rsync"); len(got) != 1 {
+		t.Fatalf("rsync invocations before resume = %d, want 1 (the interrupted one)", len(got))
 	}
 	task := run.Tasks[0]
 	if task.Status != state.StatusPending || !strings.Contains(task.Error, "interrupted") {

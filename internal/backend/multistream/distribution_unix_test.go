@@ -869,21 +869,41 @@ func TestRampUpNotSlowerThanEager(t *testing.T) {
 			}
 		}
 	}
-	eager, eagerSeen := run(t, envRejectBatch+"=1")
-	progressive, progSeen := run(t)
-	t.Logf("2 files × 4 streams, 100 ms logins, 1 MiB/s per session: eager %v (assigned/used %v), progressive %v (assigned/used %v)",
-		eager, eagerSeen, progressive, progSeen)
-	// The eager ramp dials every session before the first lease, so the
-	// pool is always full when a file ends.
-	for i, f := range eagerSeen {
-		if f.live != files*streams {
-			t.Errorf("eager: %d live sessions when file %d ended, want %d", f.live, i, files*streams)
+	// One wall-clock sample per mode is at the mercy of a noisy CI host
+	// (a single slow sample failed the 10% bound on ubuntu-latest). The
+	// distribution is checked on every round; the timing bound compares
+	// the fastest run of each mode, the usual noise-robust estimate, and
+	// takes up to three rounds to be met.
+	var eager, progressive time.Duration
+	for round := 1; round <= 3; round++ {
+		e, eagerSeen := run(t, envRejectBatch+"=1")
+		pr, progSeen := run(t)
+		t.Logf("round %d, 2 files × 4 streams, 100 ms logins, 1 MiB/s per session: eager %v (assigned/used %v), progressive %v (assigned/used %v)",
+			round, e, eagerSeen, pr, progSeen)
+		// The eager ramp dials every session before the first lease, so
+		// the pool is always full when a file ends.
+		for i, f := range eagerSeen {
+			if f.live != files*streams {
+				t.Errorf("eager: %d live sessions when file %d ended, want %d", f.live, i, files*streams)
+			}
+		}
+		checkSessions(t, "eager", eagerSeen)
+		checkSessions(t, "progressive", progSeen)
+		if t.Failed() {
+			return
+		}
+		if eager == 0 || e < eager {
+			eager = e
+		}
+		if progressive == 0 || pr < progressive {
+			progressive = pr
+		}
+		if progressive <= eager+eager/10 {
+			break
 		}
 	}
-	checkSessions(t, "eager", eagerSeen)
-	checkSessions(t, "progressive", progSeen)
 	if limit := eager + eager/10; progressive > limit {
-		t.Errorf("progressive ramp-up took %v, eager dialing %v; want at most %v", progressive, eager, limit)
+		t.Errorf("progressive ramp-up took %v at best, eager dialing %v at best; want at most %v", progressive, eager, limit)
 	}
 	if _, err := os.Stat(env.remoteDir); err != nil {
 		t.Fatal(err)
