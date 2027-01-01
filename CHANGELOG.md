@@ -4,9 +4,21 @@ All notable changes to CatSync are listed here. Versions follow
 [Semantic Versioning](https://semver.org/); before 1.0, a minor version may
 change behavior.
 
-## [Unreleased]
+## [v0.3.2] — 2027-01-01
+
+Bug fixes for the daemon transport, rsync progress and pure small-file
+runs, plus security updates to the Go toolchain and dependencies. No flags,
+state formats or exit codes changed.
 
 ### Bug fixes
+
+- **A cancelled rsync batch on `--transport daemon` could hang catsync at
+  exit.** *(#31)*
+  - When the local rsync process went away, the copier reading its output
+    stopped. The remote session's reader then blocked writing output nobody
+    read, never closed the error stream, and shutdown waited on it forever.
+  - Closing a session now also closes both output pipes, and the copier
+    keeps draining output after rsync is gone.
 
 - **`--transport daemon` ignored an ssh_config host alias for direct data.**
   - The SSH bootstrap used the alias correctly, but the direct mTLS data
@@ -24,9 +36,6 @@ change behavior.
     counter gives live per-file completion; when a batch exits, the display
     reconciles that optimistic count against the final post-transfer count
     (including cancelled/failed siblings).
-- **CI vulnerability scan / toolchain refresh.**
-  - Updated the toolchain to go1.26.12 and golang.org/x/net to v0.64.0 for
-    the Go standard-library and HTTP/2 fixes reported by govulncheck.
 - **A pure small-file transfer could fail every parallel-rsync batch at once
   and report them as separate rsync failures.**
   - When only `parallel-rsync` had work (for example 42k small files and no
@@ -41,6 +50,22 @@ change behavior.
     leaves it resumable.
   - Cancelled siblings no longer print their termination stderr as separate
     errors; the original failing batch remains the reported cause.
+
+### Security and dependencies
+
+- **Go toolchain 1.26.12** fixes standard-library vulnerabilities reachable
+  from CatSync's daemon transport (GO-2026-7049, GO-2026-7051,
+  GO-2026-7052).
+- **Dependency updates:**
+  - `golang.org/x/net` v0.63.0 → v0.64.0, `golang.org/x/crypto` v0.59.0 →
+    v0.60.0
+  - `golang.org/x/sys` v0.50.0 → v0.51.0 *(#27)*
+  - `github.com/quic-go/quic-go` v0.66.0 → v0.67.0 *(#28)*
+  - CI: `golangci/golangci-lint-action` v9 → v10 *(#29)*
+
+### Development and CI
+
+- Two timing-dependent tests no longer fail on slow CI runners. *(#30)*
 
 ## [v0.3.1] — 2026-12-04
 
@@ -345,6 +370,7 @@ See the [v0.2.0 release](https://github.com/dotfrankruan/CatSync/releases/tag/v0
 
 First release. See the [v0.1.0 release](https://github.com/dotfrankruan/CatSync/releases/tag/v0.1.0).
 
+[v0.3.2]: https://github.com/dotfrankruan/CatSync/compare/v0.3.1...v0.3.2
 [v0.3.1]: https://github.com/dotfrankruan/CatSync/compare/v0.3.0...v0.3.1
 [v0.3.0]: https://github.com/dotfrankruan/CatSync/compare/v0.2.0...v0.3.0
 [v0.2.0]: https://github.com/dotfrankruan/CatSync/compare/v0.1.0...v0.2.0
