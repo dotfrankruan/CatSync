@@ -195,6 +195,14 @@ func (s *ExecSession) Close() {
 	s.closeOne.Do(func() {
 		_ = s.writeFrame(protocol.ExecFrameCancel, nil)
 		_ = s.rw.Close()
+		// Closing rw alone is not enough: the frame reader may be blocked
+		// handing a stdout or stderr frame to a pipe nobody reads any
+		// more (the local consumer of that stream already stopped). It
+		// would then never see the closed stream, never close the other
+		// pipe, and whoever still reads that one would wait forever.
+		// Closing the read ends fails those pipe writes and reads at once.
+		_ = s.stdoutR.CloseWithError(net.ErrClosed)
+		_ = s.stderrR.CloseWithError(net.ErrClosed)
 	})
 }
 
