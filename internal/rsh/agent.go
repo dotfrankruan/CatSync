@@ -201,6 +201,10 @@ func (a *Agent) handle(conn net.Conn) {
 			n, rerr := r.Read(buf)
 			if n > 0 {
 				if writeFrame(typ, buf[:n]) != nil {
+					// The helper is gone. Keep draining so the exec
+					// session's reader never blocks on this stream and
+					// still reaches the exit record (or the close).
+					_, _ = io.Copy(io.Discard, r)
 					return
 				}
 			}
